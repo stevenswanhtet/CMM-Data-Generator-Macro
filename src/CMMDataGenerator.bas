@@ -84,26 +84,23 @@ Private Const MC_DATE_FORMAT As String = "dd\/mm\/yy"   ' MC_DATE is written as 
 
 ' ---------- Feature data settings ----------
 Private Const POSITION_MULTIPLIER As Double = 2#
-' TP groups: the hole sits at a steady offset from nominal, so the TP runs at a level
-' (TP_LEVEL_MIN..MAX x tolerance) instead of piling up near zero. The spread around
-' that level is set so the TP Cpk lands between the minimum and minimum + CPK_SPREAD.
-' A TP is never above its tolerance (the offset is scaled back if it would be).
-Private Const TP_LEVEL_MIN As Double = 0.15        ' TP of the common hole offset (before fixture offsets), as a share of the TP tolerance
-Private Const TP_LEVEL_MAX As Double = 0.3
-Private Const TP_TARGET_SPREAD As Double = 0.3     ' TP Cpk target = minimum .. minimum + this (aims low, so the spread is as wide as allowed)
-Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its Cpk is between the minimum and minimum + this
-' Every machine+fixture sits at its own hole position: an offset per fixture (F1, F2)
-' plus an own offset per machine+fixture, in any direction, sized to the TP tolerance.
-' With 0.1 the machine+fixture averages on one axis spread over about 0.4 x tolerance
-' (e.g. about 20 microns for a 0.05 TP).
-Private Const TP_FIXTURE_AXIS_SPREAD As Double = 0.05 ' sd per axis of the F1 / F2 offsets, as a share of the TP tolerance
-Private Const TP_STATION_AXIS_SPREAD As Double = 0.1  ' sd per axis of each machine+fixture's own offset, as a share of the TP tolerance
-Private Const TP_MAX_STATION_LEVEL As Double = 0.8    ' no machine+fixture averages a TP above this share of the tolerance
-' Rare events (TP groups only):
-Private Const TP_STEP_PROBABILITY As Double = 0.02 ' chance per machine+fixture per day that the hole position steps (tool change / offset correction)
-Private Const TP_STEP_SIZE As Double = 0.8         ' size of a step, in axis sigmas (normal, any direction)
+' TP groups: each axis is built from physical error sources, each sized as a share
+' of the radius budget (TP tolerance / POSITION_MULTIPLIER, e.g. 0.025 for a 0.05 TP).
+' TP is then calculated from the axes. Change the shares to change the picture.
+Private Const TP_SHARE_FIXTURE As Double = 0.4     ' fixture locating (pins, pads, clamping): fixed offset per machine+fixture, random direction
+Private Const TP_SHARE_MACHINE As Double = 0.2     ' machine (spindle alignment, tool length/runout): fixed offset per machine, shared by both fixtures
+Private Const TP_SHARE_DRIFT As Double = 0.2       ' tool wear + thermal growth: slow changes per machine
+Private Const TP_WEAR_PART As Double = 0.6         ' part of TP_SHARE_DRIFT that is tool wear (the rest is thermal, through the day)
+Private Const TP_TOOL_LIFE_MIN As Long = 15        ' days between tool changes (wear builds up, then jumps back at a change)
+Private Const TP_TOOL_LIFE_MAX As Long = 45
+Private Const TP_MIN_NOISE As Double = 0.03        ' part-to-part noise is never below this share of the radius budget (CMM repeatability, chips, casting)
+' Part-to-part noise is whatever is left: sized so the worst machine+fixture meets the
+' Cpk target. If even the smallest noise cannot meet it, the fixed sources are scaled back.
+' Fixed offsets are drawn at 50-100% of their share.
+Private Const TP_TARGET_SPREAD As Double = 0.3     ' TP Cpk target = minimum .. minimum + this
+Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its worst-group Cpk is between the minimum and minimum + this
 Private Const TP_OUTLIER_PROBABILITY As Double = 0.005 ' chance a single part is an outlier
-Private Const TP_OUTLIER_MIN As Double = 2.5       ' outlier kick, in axis sigmas
+Private Const TP_OUTLIER_MIN As Double = 2.5       ' outlier kick, in noise sigmas
 Private Const TP_OUTLIER_MAX As Double = 4#
 Private Const OUTPUT_DECIMALS As Long = 4          ' decimals stored in the results (the CMM reads 4 decimals)
 Private Const MAX_REJECTION_TRIES As Long = 1000   ' tries per random value
@@ -297,6 +294,7 @@ Private gMachineCountOp(1 To 3) As Long    ' machines per operation
 Private gRowOp() As String                 ' finishing operation of each feature row (for the check report)
 Private gRowOpIndex() As Long              ' same, as operation index (1 = last op)
 Private gDie() As Long                     ' die number of each part
+Private gHourOfDay() As Double             ' measurement time of each part, hours after midnight
 Private gCastMode As Boolean               ' True while a cast feature is generated
 Private gTotalDays As Long                 ' number of production days
 Private gMachineCount As Long
@@ -1962,6 +1960,7 @@ Private Sub SetStructureFromParts( _
     ReDim gDayIndex(1 To numberOfParts)
     ReDim gStation(1 To numberOfParts)
     ReDim gDie(1 To numberOfParts)
+    ReDim gHourOfDay(1 To numberOfParts)
     ReDim gMachineOp(1 To 3, 1 To numberOfParts)
     ReDim gFixtureOp(1 To 3, 1 To numberOfParts)
 
@@ -1982,6 +1981,7 @@ Private Sub SetStructureFromParts( _
 
         gDayIndex(partNumber) = parts(partNumber).machiningDate - firstDay
         gDie(partNumber) = parts(partNumber).dieNumber
+        gHourOfDay(partNumber) = parts(partNumber).secondsOfDay / 3600#
 
         'Operation 1: the last operation.
         gMachineOp(1, partNumber) = parts(partNumber).lastOpMachine
@@ -2722,33 +2722,17 @@ Private Function GeneratePositionGroup( _
     Dim rawDeviation() As Double
     Dim coordinates() As Double
     Dim bestCoordinates() As Double
-    Dim direction(1 To MAX_TP_AXES) As Double
-    Dim tpLevel As Double
-    Dim axisSigma As Double
-    Dim fillSigma As Double
-    Dim steppedShare As Double
-    Dim radialValue As Double
-    Dim cpkGap As Double
-    Dim bestGap As Double
-    Dim baseAxisSigma As Double
-    Dim highestLevel As Double
-    Dim spreadScale As Double
-    Dim groupIds() As Long
-    Dim groupCount As Long
-    Dim fixtureOffset(1 To 2, 1 To MAX_TP_AXES) As Double
-    Dim stationOffset() As Double
-    Dim totalOffset(1 To MAX_TP_AXES) As Double
-    Dim fixtureNumber As Long
-    Dim stationNumber As Long
-    Dim levelShift As Double
     Dim positions() As Double
     Dim bestPositions() As Double
+    Dim groupIds() As Long
+    Dim groupCount As Long
 
     Dim squaredSum As Double
     Dim axisDeviation As Double
     Dim observedCpk As Double
     Dim bestCpk As Double
-    Dim accepted As Boolean
+    Dim cpkGap As Double
+    Dim bestGap As Double
 
     Dim axisNumber As Long
     Dim partNumber As Long
@@ -2788,6 +2772,14 @@ Private Function GeneratePositionGroup( _
 
     If positionTolerance <= 0 Then Exit Function
 
+    ReDim coordinates(1 To axisCount, 1 To numberOfParts)
+    ReDim bestCoordinates(1 To axisCount, 1 To numberOfParts)
+    ReDim positions(1 To numberOfParts)
+    ReDim bestPositions(1 To numberOfParts)
+
+    'The minimum Cpk applies to each machine + fixture.
+    groupCount = BuildGroupIds(GROUP_STATION, groupIds, numberOfParts)
+
     If isConcentricity Then
 
         'Axes get 35% of the concentricity upper limit (never more than
@@ -2798,113 +2790,20 @@ Private Function GeneratePositionGroup( _
             axisLimit = smallestAxisHalf
         End If
 
-    Else
-
-        'Largest radial offset a part may have (the TP is capped at the tolerance below).
-        axisLimit = positionTolerance / POSITION_MULTIPLIER
-
-    End If
-
-    If axisLimit <= 0 Then Exit Function
-
-    ReDim deviation(1 To numberOfParts)
-    ReDim rawDeviation(1 To axisCount, 1 To numberOfParts)
-    ReDim coordinates(1 To axisCount, 1 To numberOfParts)
-    ReDim bestCoordinates(1 To axisCount, 1 To numberOfParts)
-    ReDim positions(1 To numberOfParts)
-    ReDim bestPositions(1 To numberOfParts)
-    bestGap = 1E+30
-
-    'The minimum Cpk applies to each machine + fixture.
-    groupCount = BuildGroupIds(GROUP_STATION, groupIds, numberOfParts)
-
-    If isConcentricity Then
+        If axisLimit <= 0 Then Exit Function
 
         'Fixed minimum Cpk, and more level difference between the fixtures.
         requiredCpk = CONC_MIN_CPK
         gFixtureSplit = CONC_FIXTURE_SPLIT
 
-    Else
+        ReDim deviation(1 To numberOfParts)
+        bestGap = 1E+30
 
-        'Tier table applies to the TP tolerance band.
-        requiredCpk = RequiredCpkForBand(positionUpper - positionLower, minimumCpk)
+        For attempt = 1 To MAX_ROW_TRIES
 
-        If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
-
-        '--- Set once per TP feature ---
-        featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
-
-        'Average TP level, and the direction of the hole's offset from nominal.
-        tpLevel = positionTolerance * _
-            (TP_LEVEL_MIN + (TP_LEVEL_MAX - TP_LEVEL_MIN) * Rnd())
-
-        RandomUnitVector direction, axisCount
-
-        'Own hole position per fixture and per machine + fixture (axis units).
-        For fixtureNumber = 1 To 2
-            For axisNumber = 1 To axisCount
-                fixtureOffset(fixtureNumber, axisNumber) = positionTolerance * _
-                    TP_FIXTURE_AXIS_SPREAD * RandomStandardNormal()
-            Next axisNumber
-        Next fixtureNumber
-
-        ReDim stationOffset(1 To gStationCount, 1 To axisCount)
-        highestLevel = 0#
-
-        For stationNumber = 1 To gStationCount
-
-            fixtureNumber = ((stationNumber - 1) Mod 2) + 1
-            squaredSum = 0#
-
-            For axisNumber = 1 To axisCount
-                stationOffset(stationNumber, axisNumber) = positionTolerance * _
-                    TP_STATION_AXIS_SPREAD * RandomStandardNormal()
-                totalOffset(axisNumber) = tpLevel / POSITION_MULTIPLIER * direction(axisNumber) + _
-                    fixtureOffset(fixtureNumber, axisNumber) + stationOffset(stationNumber, axisNumber)
-                squaredSum = squaredSum + totalOffset(axisNumber) * totalOffset(axisNumber)
-            Next axisNumber
-
-            levelShift = POSITION_MULTIPLIER * Sqr(squaredSum)   'average TP of this machine + fixture
-
-            'Too close to the limit: pull this machine + fixture back towards nominal.
-            If levelShift > TP_MAX_STATION_LEVEL * positionTolerance Then
-
-                For axisNumber = 1 To axisCount
-                    stationOffset(stationNumber, axisNumber) = _
-                        totalOffset(axisNumber) * TP_MAX_STATION_LEVEL * positionTolerance / levelShift _
-                        - tpLevel / POSITION_MULTIPLIER * direction(axisNumber) _
-                        - fixtureOffset(fixtureNumber, axisNumber)
-                Next axisNumber
-
-                levelShift = TP_MAX_STATION_LEVEL * positionTolerance
-
-            End If
-
-            If levelShift > highestLevel Then highestLevel = levelShift
-
-        Next stationNumber
-
-        'Spread inside one fixture: the highest fixture just meets featureCpk.
-        baseAxisSigma = MaximumValue(positionTolerance - highestLevel, 0.1 * positionTolerance) / _
-                        (3# * featureCpk) / POSITION_MULTIPLIER
-
-        steppedShare = 1# - (1# - TP_STEP_PROBABILITY) ^ (gTotalDays / 2#)
-        spreadScale = 1#
-
-    End If
-
-    For attempt = 1 To MAX_ROW_TRIES
-
-        If isConcentricity Then
             featureCpk = requiredCpk + CPK_SPREAD * Rnd()
-        Else
-            axisSigma = baseAxisSigma * spreadScale
-            fillSigma = axisSigma / Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
-        End If
 
-        For axisNumber = 1 To axisCount
-
-            If isConcentricity Then
+            For axisNumber = 1 To axisCount
 
                 'One stable mean deviation for this axis.
                 meanDeviation = (Rnd() - 0.5) * (2# * axisLimit) * featureShift
@@ -2913,124 +2812,53 @@ Private Function GeneratePositionGroup( _
                     meanDeviation + axisLimit, _
                     axisLimit - meanDeviation) / (3# * featureCpk)
 
-            Else
-
-                'Steady offset of the hole along its direction.
-                meanDeviation = tpLevel / POSITION_MULTIPLIER * direction(axisNumber)
-                standardDeviation = fillSigma
-
-            End If
-
-            If standardDeviation <= 0 Then
-                standardDeviation = (2# * axisLimit) / (6# * featureCpk)
-            End If
-
-            FillSeries deviation, numberOfParts, -axisLimit, axisLimit, _
-                       meanDeviation, standardDeviation, False, True
-
-            For partNumber = 1 To numberOfParts
-                rawDeviation(axisNumber, partNumber) = deviation(partNumber)
-            Next partNumber
-
-        Next axisNumber
-
-        If Not isConcentricity Then
-
-            For partNumber = 1 To numberOfParts
-
-                For axisNumber = 1 To axisCount
-                    rawDeviation(axisNumber, partNumber) = rawDeviation(axisNumber, partNumber) + _
-                        fixtureOffset(gFixture(partNumber), axisNumber) + _
-                        stationOffset(gStation(partNumber), axisNumber)
-                Next axisNumber
-
-            Next partNumber
-
-            'Occasional steps per machine+fixture, and single outliers.
-            AddTpRareEvents rawDeviation, axisCount, numberOfParts, axisSigma
-
-            'Never above the TP tolerance: scale the offset back if needed.
-            For partNumber = 1 To numberOfParts
-
-                squaredSum = 0
-
-                For axisNumber = 1 To axisCount
-                    squaredSum = squaredSum + _
-                        rawDeviation(axisNumber, partNumber) * rawDeviation(axisNumber, partNumber)
-                Next axisNumber
-
-                radialValue = POSITION_MULTIPLIER * Sqr(squaredSum)
-
-                If radialValue > positionTolerance * 0.999 Then
-                    For axisNumber = 1 To axisCount
-                        rawDeviation(axisNumber, partNumber) = rawDeviation(axisNumber, partNumber) * _
-                            positionTolerance * 0.999 / radialValue
-                    Next axisNumber
+                If standardDeviation <= 0 Then
+                    standardDeviation = (2# * axisLimit) / (6# * featureCpk)
                 End If
 
-            Next partNumber
+                FillSeries deviation, numberOfParts, -axisLimit, axisLimit, _
+                           meanDeviation, standardDeviation, False, True
 
-        End If
+                For partNumber = 1 To numberOfParts
+                    coordinates(axisNumber, partNumber) = Round( _
+                        axisNominal(axisNumber) + deviation(partNumber), OUTPUT_DECIMALS)
+                Next partNumber
 
-        For partNumber = 1 To numberOfParts
-            For axisNumber = 1 To axisCount
-                coordinates(axisNumber, partNumber) = Round( _
-                    axisNominal(axisNumber) + rawDeviation(axisNumber, partNumber), _
-                    OUTPUT_DECIMALS)
-            Next axisNumber
-        Next partNumber
-
-        For partNumber = 1 To numberOfParts
-
-            squaredSum = 0
-
-            For axisNumber = 1 To axisCount
-                axisDeviation = coordinates(axisNumber, partNumber) - _
-                                axisNominal(axisNumber)
-                squaredSum = squaredSum + axisDeviation * axisDeviation
             Next axisNumber
 
-            positions(partNumber) = Round( _
-                POSITION_MULTIPLIER * Sqr(squaredSum), OUTPUT_DECIMALS)
+            CalculatePositions coordinates, axisNominal, positions, axisCount, _
+                               numberOfParts, positionTolerance
 
-            'Safety: never above the TP tolerance.
-            If positions(partNumber) > positionTolerance Then
-                positions(partNumber) = positionTolerance
+            observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
+                                          True, 0#, positionTolerance)
+
+            cpkGap = CpkBandGap(observedCpk, requiredCpk, 1E+30)
+
+            If cpkGap < bestGap Then
+                bestGap = cpkGap
+                bestCpk = observedCpk
+                CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
+                          axisCount, numberOfParts
             End If
 
-        Next partNumber
+            If cpkGap = 0# Then Exit For
 
-        'TP has only an upper limit, so Cpk = (upper limit - mean) / 3 sigma,
-        'taken for the worst machine + fixture.
-        observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
-                                      True, 0#, positionTolerance)
+        Next attempt
 
-        'Distance from the accepted Cpk band. Concentricity: at or above the
-        'requirement. TP: between the requirement and requirement + TP_CPK_BAND,
-        'so it does not come out far better than the target.
-        If isConcentricity Then
-            cpkGap = CpkBandGap(observedCpk, requiredCpk, 1E+30)
-        Else
-            cpkGap = CpkBandGap(observedCpk, requiredCpk, TP_CPK_BAND)
-        End If
+        gFixtureSplit = 0#
 
-        If cpkGap < bestGap Then
-            bestGap = cpkGap
-            bestCpk = observedCpk
-            CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
-                      axisCount, numberOfParts
-        End If
+    Else
 
-        If cpkGap = 0# Then
-            accepted = True
-            Exit For
-        End If
+        'Tier table applies to the TP tolerance band.
+        requiredCpk = RequiredCpkForBand(positionUpper - positionLower, minimumCpk)
 
-        If Not isConcentricity Then
-            spreadScale = NextSpreadScale(spreadScale, observedCpk, featureCpk)
-        End If
+        If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
 
-    Next attempt
+        GenerateTpFromCauses axisNominal, axisCount, positionTolerance, requiredCpk, _
+                             groupIds, groupCount, numberOfParts, _
+                             bestCoordinates, bestPositions, bestCpk
+
+    End If
 
     If bestCpk < requiredCpk Then gBelowMinCpk = gBelowMinCpk + 1
 
@@ -3045,11 +2873,276 @@ Private Function GeneratePositionGroup( _
 
     Next partNumber
 
-    gFixtureSplit = 0#
-
     GeneratePositionGroup = True
 
 End Function
+
+' TP (rounded) of every part from its axis coordinates; never above the tolerance.
+Private Sub CalculatePositions( _
+    ByRef coordinates() As Double, _
+    ByRef axisNominal() As Double, _
+    ByRef positions() As Double, _
+    ByVal axisCount As Long, _
+    ByVal numberOfParts As Long, _
+    ByVal positionTolerance As Double)
+
+    Dim partNumber As Long
+    Dim axisNumber As Long
+    Dim squaredSum As Double
+    Dim axisDeviation As Double
+
+    For partNumber = 1 To numberOfParts
+
+        squaredSum = 0#
+
+        For axisNumber = 1 To axisCount
+            axisDeviation = coordinates(axisNumber, partNumber) - axisNominal(axisNumber)
+            squaredSum = squaredSum + axisDeviation * axisDeviation
+        Next axisNumber
+
+        positions(partNumber) = Round(POSITION_MULTIPLIER * Sqr(squaredSum), OUTPUT_DECIMALS)
+
+        If positions(partNumber) > positionTolerance Then
+            positions(partNumber) = positionTolerance
+        End If
+
+    Next partNumber
+
+End Sub
+
+' TP group built from physical error sources (see TP_SHARE_ constants):
+'   axis deviation = fixture offset (per machine+fixture) + machine offset
+'                    + tool wear (per machine, builds up, resets at a tool change)
+'                    + thermal growth (per machine, through the day)
+'                    + part-to-part noise (+ rare outliers).
+' The noise is sized so the worst machine+fixture meets the Cpk target; if the
+' fixed sources alone are too large, they are scaled back. Returns the best
+' coordinates, TP values and their worst-group Cpk.
+Private Sub GenerateTpFromCauses( _
+    ByRef axisNominal() As Double, _
+    ByVal axisCount As Long, _
+    ByVal positionTolerance As Double, _
+    ByVal requiredCpk As Double, _
+    ByRef groupIds() As Long, _
+    ByVal groupCount As Long, _
+    ByVal numberOfParts As Long, _
+    ByRef bestCoordinates() As Double, _
+    ByRef bestPositions() As Double, _
+    ByRef bestCpk As Double)
+
+    Dim radiusBudget As Double
+    Dim featureCpk As Double
+    Dim direction(1 To MAX_TP_AXES) As Double
+    Dim stationOffset() As Double
+    Dim machineOffset() As Double
+    Dim wearDirection() As Double
+    Dim thermalDirection() As Double
+    Dim wearLevel() As Double
+    Dim systematic() As Double
+    Dim coordinates() As Double
+    Dim positions() As Double
+    Dim stationSum() As Double
+    Dim stationCountParts() As Long
+
+    Dim stationNumber As Long
+    Dim machineNumber As Long
+    Dim dayNumber As Long
+    Dim partNumber As Long
+    Dim axisNumber As Long
+    Dim attempt As Long
+    Dim toolLife As Long
+    Dim toolAge As Long
+
+    Dim magnitude As Double
+    Dim thermalAmplitude As Double
+    Dim thermalNow As Double
+    Dim highestLevel As Double
+    Dim stationLevel As Double
+    Dim squaredSum As Double
+    Dim radialValue As Double
+    Dim baseNoise As Double
+    Dim noiseScale As Double
+    Dim systematicScale As Double
+    Dim noiseSigma As Double
+    Dim kickSize As Double
+    Dim observedCpk As Double
+    Dim cpkGap As Double
+    Dim bestGap As Double
+
+    radiusBudget = positionTolerance / POSITION_MULTIPLIER
+    featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
+
+    '--- Fixed sources -------------------------------------------------
+    ReDim stationOffset(1 To gStationCount, 1 To axisCount)
+    ReDim machineOffset(1 To gMachineCount, 1 To axisCount)
+    ReDim wearDirection(1 To gMachineCount, 1 To axisCount)
+    ReDim thermalDirection(1 To gMachineCount, 1 To axisCount)
+    ReDim wearLevel(1 To gMachineCount, 0 To gTotalDays - 1)
+
+    For stationNumber = 1 To gStationCount
+        RandomUnitVector direction, axisCount
+        magnitude = TP_SHARE_FIXTURE * radiusBudget * (0.5 + 0.5 * Rnd())
+        For axisNumber = 1 To axisCount
+            stationOffset(stationNumber, axisNumber) = magnitude * direction(axisNumber)
+        Next axisNumber
+    Next stationNumber
+
+    For machineNumber = 1 To gMachineCount
+
+        RandomUnitVector direction, axisCount
+        magnitude = TP_SHARE_MACHINE * radiusBudget * (0.5 + 0.5 * Rnd())
+        For axisNumber = 1 To axisCount
+            machineOffset(machineNumber, axisNumber) = magnitude * direction(axisNumber)
+        Next axisNumber
+
+        RandomUnitVector direction, axisCount
+        For axisNumber = 1 To axisCount
+            wearDirection(machineNumber, axisNumber) = direction(axisNumber)
+        Next axisNumber
+
+        RandomUnitVector direction, axisCount
+        For axisNumber = 1 To axisCount
+            thermalDirection(machineNumber, axisNumber) = direction(axisNumber)
+        Next axisNumber
+
+        'Tool wear: builds up over the tool's life, back to zero at a tool change.
+        toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
+        toolAge = RandBetween(0, toolLife - 1)
+
+        For dayNumber = 0 To gTotalDays - 1
+            If toolAge >= toolLife Then
+                toolAge = 0
+                toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
+            End If
+            wearLevel(machineNumber, dayNumber) = TP_SHARE_DRIFT * TP_WEAR_PART * _
+                radiusBudget * toolAge / toolLife
+            toolAge = toolAge + 1
+        Next dayNumber
+
+    Next machineNumber
+
+    thermalAmplitude = TP_SHARE_DRIFT * (1# - TP_WEAR_PART) * radiusBudget
+
+    'Sum of the fixed sources for every part.
+    ReDim systematic(1 To axisCount, 1 To numberOfParts)
+    ReDim stationSum(1 To gStationCount, 1 To axisCount)
+    ReDim stationCountParts(1 To gStationCount)
+
+    For partNumber = 1 To numberOfParts
+
+        machineNumber = gMachine(partNumber)
+        stationNumber = gStation(partNumber)
+        thermalNow = thermalAmplitude * _
+            Cos(2# * PI_VALUE * (gHourOfDay(partNumber) - TEMP_PEAK_HOUR) / 24#)
+
+        For axisNumber = 1 To axisCount
+            systematic(axisNumber, partNumber) = _
+                stationOffset(stationNumber, axisNumber) + _
+                machineOffset(machineNumber, axisNumber) + _
+                wearLevel(machineNumber, gDayIndex(partNumber)) * wearDirection(machineNumber, axisNumber) + _
+                thermalNow * thermalDirection(machineNumber, axisNumber)
+            stationSum(stationNumber, axisNumber) = stationSum(stationNumber, axisNumber) + _
+                systematic(axisNumber, partNumber)
+        Next axisNumber
+
+        stationCountParts(stationNumber) = stationCountParts(stationNumber) + 1
+
+    Next partNumber
+
+    'Average TP of the highest machine + fixture (fixed sources only).
+    highestLevel = 0#
+
+    For stationNumber = 1 To gStationCount
+        If stationCountParts(stationNumber) > 0 Then
+            squaredSum = 0#
+            For axisNumber = 1 To axisCount
+                squaredSum = squaredSum + (stationSum(stationNumber, axisNumber) / _
+                    stationCountParts(stationNumber)) ^ 2
+            Next axisNumber
+            stationLevel = POSITION_MULTIPLIER * Sqr(squaredSum)
+            If stationLevel > highestLevel Then highestLevel = stationLevel
+        End If
+    Next stationNumber
+
+    '--- Part-to-part noise: whatever is left for the worst fixture --------
+    baseNoise = MaximumValue(positionTolerance - highestLevel, 0.1 * positionTolerance) / _
+                (3# * featureCpk) / POSITION_MULTIPLIER
+    noiseScale = 1#
+    systematicScale = 1#
+    bestGap = 1E+30
+
+    ReDim coordinates(1 To axisCount, 1 To numberOfParts)
+    ReDim positions(1 To numberOfParts)
+
+    For attempt = 1 To MAX_ROW_TRIES
+
+        noiseSigma = MaximumValue(baseNoise * noiseScale, TP_MIN_NOISE * radiusBudget)
+
+        For partNumber = 1 To numberOfParts
+
+            For axisNumber = 1 To axisCount
+                direction(axisNumber) = systematicScale * systematic(axisNumber, partNumber) + _
+                    noiseSigma * RandomStandardNormal()
+            Next axisNumber
+
+            'Rare outlier: a kick of a few noise sigmas in a random direction.
+            If Rnd() < TP_OUTLIER_PROBABILITY Then
+                kickSize = (TP_OUTLIER_MIN + (TP_OUTLIER_MAX - TP_OUTLIER_MIN) * Rnd()) * noiseSigma
+                squaredSum = 0#
+                For axisNumber = 1 To axisCount
+                    squaredSum = squaredSum + 1#
+                Next axisNumber
+                For axisNumber = 1 To axisCount
+                    direction(axisNumber) = direction(axisNumber) + _
+                        kickSize * RandomStandardNormal() / Sqr(squaredSum)
+                Next axisNumber
+            End If
+
+            'Never above the TP tolerance: scale the offset back if needed.
+            squaredSum = 0#
+            For axisNumber = 1 To axisCount
+                squaredSum = squaredSum + direction(axisNumber) * direction(axisNumber)
+            Next axisNumber
+
+            radialValue = POSITION_MULTIPLIER * Sqr(squaredSum)
+
+            For axisNumber = 1 To axisCount
+                If radialValue > positionTolerance * 0.999 Then
+                    direction(axisNumber) = direction(axisNumber) * positionTolerance * 0.999 / radialValue
+                End If
+                coordinates(axisNumber, partNumber) = Round( _
+                    axisNominal(axisNumber) + direction(axisNumber), OUTPUT_DECIMALS)
+            Next axisNumber
+
+        Next partNumber
+
+        CalculatePositions coordinates, axisNominal, positions, axisCount, _
+                           numberOfParts, positionTolerance
+
+        observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
+                                      True, 0#, positionTolerance)
+
+        cpkGap = CpkBandGap(observedCpk, requiredCpk, TP_CPK_BAND)
+
+        If cpkGap < bestGap Then
+            bestGap = cpkGap
+            bestCpk = observedCpk
+            CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
+                      axisCount, numberOfParts
+        End If
+
+        If cpkGap = 0# Then Exit Sub
+
+        'Too low even with the smallest noise: scale the fixed sources back.
+        If observedCpk < requiredCpk And baseNoise * noiseScale <= TP_MIN_NOISE * radiusBudget Then
+            systematicScale = systematicScale * 0.9
+        Else
+            noiseScale = NextSpreadScale(noiseScale, observedCpk, featureCpk)
+        End If
+
+    Next attempt
+
+End Sub
 
 ' Generates the linked concentricity pair (see LINK_ constants) in one go.
 ' Axis k=1 takes cos(angle), axis k=2 takes sin(angle) of the radial offset
@@ -3955,72 +4048,6 @@ Private Sub RandomUnitVector(ByRef direction() As Double, ByVal axisCount As Lon
     For axisNumber = 1 To axisCount
         direction(axisNumber) = direction(axisNumber) / vectorLength
     Next axisNumber
-
-End Sub
-
-' Rare events for a TP group (see TP_STEP_ and TP_OUTLIER_ constants):
-'  - each machine + fixture can step to a new hole offset on any day
-'    (tool change or offset correction); the step holds until the next one;
-'  - single parts can be outliers, kicked a few sigmas in a random direction.
-Private Sub AddTpRareEvents( _
-    ByRef deviations() As Double, _
-    ByVal axisCount As Long, _
-    ByVal numberOfParts As Long, _
-    ByVal axisSigma As Double)
-
-    Dim stepOffset() As Double
-    Dim currentStep(1 To MAX_TP_AXES) As Double
-    Dim direction(1 To MAX_TP_AXES) As Double
-    Dim stationNumber As Long
-    Dim dayNumber As Long
-    Dim axisNumber As Long
-    Dim partNumber As Long
-    Dim kickSize As Double
-
-    ReDim stepOffset(1 To gStationCount, 0 To gTotalDays - 1, 1 To axisCount)
-
-    For stationNumber = 1 To gStationCount
-
-        For axisNumber = 1 To axisCount
-            currentStep(axisNumber) = 0#
-        Next axisNumber
-
-        For dayNumber = 0 To gTotalDays - 1
-
-            If Rnd() < TP_STEP_PROBABILITY Then
-                For axisNumber = 1 To axisCount
-                    currentStep(axisNumber) = TP_STEP_SIZE * axisSigma * RandomStandardNormal()
-                Next axisNumber
-            End If
-
-            For axisNumber = 1 To axisCount
-                stepOffset(stationNumber, dayNumber, axisNumber) = currentStep(axisNumber)
-            Next axisNumber
-
-        Next dayNumber
-
-    Next stationNumber
-
-    For partNumber = 1 To numberOfParts
-
-        For axisNumber = 1 To axisCount
-            deviations(axisNumber, partNumber) = deviations(axisNumber, partNumber) + _
-                stepOffset(gStation(partNumber), gDayIndex(partNumber), axisNumber)
-        Next axisNumber
-
-        If Rnd() < TP_OUTLIER_PROBABILITY Then
-
-            RandomUnitVector direction, axisCount
-            kickSize = (TP_OUTLIER_MIN + (TP_OUTLIER_MAX - TP_OUTLIER_MIN) * Rnd()) * axisSigma
-
-            For axisNumber = 1 To axisCount
-                deviations(axisNumber, partNumber) = deviations(axisNumber, partNumber) + _
-                    kickSize * direction(axisNumber)
-            Next axisNumber
-
-        End If
-
-    Next partNumber
 
 End Sub
 
