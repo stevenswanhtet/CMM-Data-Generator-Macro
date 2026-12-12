@@ -90,6 +90,10 @@ Private Const POSITION_MULTIPLIER As Double = 2#
 ' A TP is never above its tolerance (the offset is scaled back if it would be).
 Private Const TP_LEVEL_MIN As Double = 0.35        ' mean TP, as a share of the TP tolerance
 Private Const TP_LEVEL_MAX As Double = 0.6
+Private Const TP_TARGET_SPREAD As Double = 0.3     ' TP Cpk target = minimum .. minimum + this (aims low, so the spread is as wide as allowed)
+Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its Cpk is between the minimum and minimum + this
+Private Const TP_FIXTURE_SHARE As Double = 0.9     ' share of the TP spread that is fixture-to-fixture (steady TP level per fixture);
+                                                   ' half is an F1-versus-F2 split, half differs per machine+fixture
 ' Rare events (TP groups only):
 Private Const TP_STEP_PROBABILITY As Double = 0.02 ' chance per machine+fixture per day that the hole position steps (tool change / offset correction)
 Private Const TP_STEP_SIZE As Double = 1.2         ' size of a step, in axis sigmas (normal, any direction)
@@ -2645,6 +2649,11 @@ Private Function GeneratePositionGroup( _
     Dim radialValue As Double
     Dim cpkGap As Double
     Dim bestGap As Double
+    Dim fixtureSigma As Double
+    Dim fixtureOffset(1 To 2) As Double
+    Dim stationLevel() As Double
+    Dim stationNumber As Long
+    Dim levelShift As Double
     Dim positions() As Double
     Dim bestPositions() As Double
 
@@ -2736,7 +2745,11 @@ Private Function GeneratePositionGroup( _
 
     For attempt = 1 To MAX_ROW_TRIES
 
-        featureCpk = requiredCpk + CPK_SPREAD * Rnd()
+        If isConcentricity Then
+            featureCpk = requiredCpk + CPK_SPREAD * Rnd()
+        Else
+            featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
+        End If
 
         If Not isConcentricity Then
 
@@ -2749,7 +2762,21 @@ Private Function GeneratePositionGroup( _
             axisSigma = (positionTolerance - tpLevel) / (3# * featureCpk) / POSITION_MULTIPLIER
 
             steppedShare = 1# - (1# - TP_STEP_PROBABILITY) ^ (gTotalDays / 2#)
-            fillSigma = axisSigma / Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
+            fillSigma = axisSigma * Sqr(1# - TP_FIXTURE_SHARE) / _
+                        Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
+
+            'Steady TP level per fixture: an F1-versus-F2 split plus an own
+            'level for every machine + fixture (moves the hole along its offset).
+            fixtureSigma = axisSigma * Sqr(TP_FIXTURE_SHARE / 2#)
+            fixtureOffset(1) = fixtureSigma * (0.7 + 0.6 * Rnd())
+            If Rnd() < 0.5 Then fixtureOffset(1) = -fixtureOffset(1)
+            fixtureOffset(2) = -fixtureOffset(1)
+
+            ReDim stationLevel(1 To gStationCount)
+
+            For stationNumber = 1 To gStationCount
+                stationLevel(stationNumber) = fixtureSigma * RandomStandardNormal()
+            Next stationNumber
 
             'Direction of the hole's offset from nominal (fixed for the feature).
             RandomUnitVector direction, axisCount
@@ -2789,6 +2816,18 @@ Private Function GeneratePositionGroup( _
         Next axisNumber
 
         If Not isConcentricity Then
+
+            For partNumber = 1 To numberOfParts
+
+                levelShift = fixtureOffset(gFixture(partNumber)) + _
+                             stationLevel(gStation(partNumber))
+
+                For axisNumber = 1 To axisCount
+                    rawDeviation(axisNumber, partNumber) = _
+                        rawDeviation(axisNumber, partNumber) + levelShift * direction(axisNumber)
+                Next axisNumber
+
+            Next partNumber
 
             'Occasional steps per machine+fixture, and single outliers.
             AddTpRareEvents rawDeviation, axisCount, numberOfParts, axisSigma
@@ -2848,12 +2887,12 @@ Private Function GeneratePositionGroup( _
         observedCpk = ObservedCpkUpper(positions, numberOfParts, positionTolerance)
 
         'Distance from the accepted Cpk band. Concentricity: at or above the
-        'requirement. TP: between the requirement and requirement + CPK_SPREAD,
+        'requirement. TP: between the requirement and requirement + TP_CPK_BAND,
         'so it does not come out far better than the target.
         If observedCpk < requiredCpk Then
             cpkGap = requiredCpk - observedCpk
-        ElseIf Not isConcentricity And observedCpk > requiredCpk + CPK_SPREAD Then
-            cpkGap = observedCpk - requiredCpk - CPK_SPREAD
+        ElseIf Not isConcentricity And observedCpk > requiredCpk + TP_CPK_BAND Then
+            cpkGap = observedCpk - requiredCpk - TP_CPK_BAND
         Else
             cpkGap = 0#
         End If
