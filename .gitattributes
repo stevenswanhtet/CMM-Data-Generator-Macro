@@ -1,0 +1,4 @@
+# VBA must be imported with Windows (CRLF) line endings; never convert them.
+*.bas -text
+*.cls -text
+*.frm -text
