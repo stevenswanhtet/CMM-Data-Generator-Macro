@@ -84,7 +84,9 @@ Private Const MC_DATE_FORMAT As String = "dd\/mm\/yy"   ' MC_DATE is written as 
 
 ' ---------- Feature data settings ----------
 Private Const POSITION_MULTIPLIER As Double = 2#
-Private Const TP_AXIS_FACTOR As Double = 0.3       ' axis limit = 30% of TP tolerance for a 2-axis group
+' TP groups: the axis spread is set from the feature's Cpk target, so the TP itself
+' uses its tolerance like any other feature (TP Cpk lands between the minimum and
+' minimum + CPK_SPREAD). Each axis is capped so no part can exceed the TP tolerance.
 Private Const OUTPUT_DECIMALS As Long = 4          ' decimals stored in the results (the CMM reads 4 decimals)
 Private Const MAX_REJECTION_TRIES As Long = 1000   ' tries per random value
 Private Const MAX_ROW_TRIES As Long = 300          ' re-draws of a feature to reach the required Cpk
@@ -193,14 +195,15 @@ Private Const TIER_TABLE As String = "0.015:1,0.03:1.33"
 
 ' ---------- Machine / fixture effects ----------
 Private Const USE_MACHINE_FIXTURE_EFFECTS As Boolean = True
-Private Const FIXTURE_DRIFT_SHARE As Double = 0.75 ' share of variation due to the station's own drift (drifting features)
-Private Const FIXTURE_LEVEL_SHARE As Double = 0.35 ' share due to machine+fixture ("station") level for fixed-offset features
+Private Const FIXTURE_DRIFT_SHARE As Double = 0.85 ' share of variation due to the station's own drift (drifting features)
+Private Const FIXTURE_LEVEL_SHARE As Double = 0.6  ' share due to machine+fixture ("station") level for fixed-offset features
 Private Const MACHINE_SHARE As Double = 0.2        ' share due to machine (diameters only)
 Private Const DRIFT_FEATURE_PROBABILITY As Double = 0.5 ' chance a feature follows regimes (else one fixed offset per fixture)
 Private Const MIN_REGIME_DAYS As Long = 7          ' a fixture stays in one "regime" (steady or drifting) for at least this many days
 Private Const MAX_REGIME_DAYS As Long = 28         ' ... and at most this many days
 Private Const DRIFT_REGIME_PROBABILITY As Double = 0.4  ' chance a regime drifts (otherwise it is steady around one value)
 Private Const REGIME_RESET_PROBABILITY As Double = 0.5  ' chance the next regime restarts near the start level (otherwise it carries on from where it ended)
+Private Const REGIME_RESET_SPREAD As Double = 1#  ' spread of a restarted station level (x amplitude); 1 = stations stay as far apart as at the start
 
 ' Diameters (tool wear): they only ever drift DOWN, towards the lower limit,
 ' and can stay steady for months.
@@ -2683,7 +2686,8 @@ Private Function GeneratePositionGroup( _
 
     Else
 
-        axisLimit = positionTolerance * TP_AXIS_FACTOR * Sqr(2#) / Sqr(CDbl(axisCount))
+        'Every axis within this limit keeps the TP inside its tolerance.
+        axisLimit = positionTolerance / (POSITION_MULTIPLIER * Sqr(CDbl(axisCount)))
 
     End If
 
@@ -2717,12 +2721,26 @@ Private Function GeneratePositionGroup( _
 
         For axisNumber = 1 To axisCount
 
-            'One stable mean deviation for this axis.
-            meanDeviation = (Rnd() - 0.5) * (2# * axisLimit) * featureShift
+            If isConcentricity Then
 
-            standardDeviation = MinimumValue( _
-                meanDeviation + axisLimit, _
-                axisLimit - meanDeviation) / (3# * featureCpk)
+                'One stable mean deviation for this axis.
+                meanDeviation = (Rnd() - 0.5) * (2# * axisLimit) * featureShift
+
+                standardDeviation = MinimumValue( _
+                    meanDeviation + axisLimit, _
+                    axisLimit - meanDeviation) / (3# * featureCpk)
+
+            Else
+
+                'TP = POSITION_MULTIPLIER x sigma x chi(axisCount). Choose the axis
+                'sigma so that (TP tolerance - mean TP) / (3 x sd TP) = featureCpk.
+                standardDeviation = positionTolerance / (POSITION_MULTIPLIER * _
+                    (ChiMean(axisCount) + 3# * featureCpk * ChiSd(axisCount)))
+
+                'Small stable offset of the axis centre (feature mean variation).
+                meanDeviation = (Rnd() - 0.5) * 2# * standardDeviation * featureShift
+
+            End If
 
             If standardDeviation <= 0 Then
                 standardDeviation = (2# * axisLimit) / (6# * featureCpk)
@@ -3086,6 +3104,9 @@ Private Sub FillSeries( _
 
     End If
 
+    'Always leave some part-to-part variation.
+    If driftShare + machineShare > 0.9 Then driftShare = 0.9 - machineShare
+
     residualShare = 1# - driftShare - machineShare
 
     sdDrift = sdTotal * Sqr(driftShare)
@@ -3268,7 +3289,7 @@ Private Sub BuildFixtureProfile( _
         Else
 
             If Rnd() < REGIME_RESET_PROBABILITY Then
-                startLevel = (Rnd() - 0.5) * 0.3 * amplitude
+                startLevel = (Rnd() - 0.5) * REGIME_RESET_SPREAD * amplitude
             Else
                 startLevel = endLevel + (Rnd() - 0.5) * 0.4 * amplitude
             End If
@@ -3429,6 +3450,28 @@ Private Function IsAxisWord(ByVal word As String) As Boolean
     IsAxisWord = _
         InStr(1, "," & AXIS_WORDS & ",", "," & word & ",", _
               vbTextCompare) > 0
+
+End Function
+
+' Mean and standard deviation of the length of a vector of 1-3 independent
+' standard normal axes (chi distribution), used to size TP groups.
+Private Function ChiMean(ByVal axisCount As Long) As Double
+
+    Select Case axisCount
+        Case 1: ChiMean = 0.797885
+        Case 2: ChiMean = 1.253314
+        Case Else: ChiMean = 1.595769
+    End Select
+
+End Function
+
+Private Function ChiSd(ByVal axisCount As Long) As Double
+
+    Select Case axisCount
+        Case 1: ChiSd = 0.60281
+        Case 2: ChiSd = 0.655136
+        Case Else: ChiSd = 0.67344
+    End Select
 
 End Function
 
