@@ -210,6 +210,28 @@ Private Const GROUP_STATION As Long = 1
 Private Const GROUP_MACHINE As Long = 2
 Private Const CPK_SPREAD As Double = 1#            ' feature Cpk = requirement .. requirement + this
 
+' ---------- Where each feature sits in its tolerance (non-TP features) ----------
+' Each feature gets a spread capability Cp between the required Cpk and
+' required + CP_SPREAD. The headroom between Cp and the required Cpk decides
+' how far off centre the feature may sit: room = 1 - required / Cp (as a
+' fraction of half the tolerance). A capable process is left off centre,
+' one near the minimum has to be kept centred. The Cpk that results stays
+' between the requirement and requirement + CPK_SPREAD.
+' The direction and size of the offset come from a score that is partly
+' SHARED: same-size diameters finished in the same op (same tool) share
+' OFFSET_SHARE_TOOL of it, and OFFSET_SHARE_CP of their Cp; other machined
+' features in the same op share OFFSET_SHARE_OP. Bores lean undersize and outside diameters oversize
+' (the safe side) by SAFE_SIDE_BIAS. Cast and form features (nominal 0,
+' lower tolerance 0) get their own score only.
+Private Const CP_SPREAD As Double = 1.5            ' spread capability Cp = requirement .. requirement + this
+Private Const OFFSET_SCORE_SCALE As Double = 1#    ' score / this = share of the room used (capped at 1)
+Private Const OFFSET_SHARE_TOOL As Double = 0.85   ' diameters: share of the score common to same-size holes in one op
+Private Const OFFSET_SHARE_CP As Double = 0.8      ' diameters: share of the Cp draw common to the same tool
+Private Const OFFSET_SHARE_OP As Double = 0.4      ' other machined features: share common to the op
+Private Const SAFE_SIDE_BIAS As Double = 0.8       ' score shift: bores undersize, outside diameters oversize
+Private Const OD_NAME_PIECES As String = "OUTER,OD ,_OD,BOSS,SPIGOT,SHAFT" ' diameter names that mean an outside diameter
+Private Const CONC_AXIS_SHIFT As Double = 0.4      ' concentricity axes: mean shift (fraction of the axis band), was the 40% prompt
+
 ' Tier table for tight tolerances: "band:Cpk" pairs, smallest band first.
 ' A feature whose tolerance band (upper limit - lower limit) is BELOW a band
 ' uses that Cpk instead of the minimum (never more than the minimum).
@@ -308,6 +330,9 @@ Private gGeneratedConcCount As Long
 Private gLinkedPairCount As Long
 Private gRowType() As String               ' kind of each feature row, used by the check report
 Private gFixtureSplit As Double            ' extra fixture separation used while generating a concentricity group
+Private gShareKeys() As String             ' keys of the shared offset scores (tool or op) of the current product
+Private gShareScores() As Double           ' shared offset score for each key
+Private gShareCount As Long                ' number of shared scores in use
 Private gSkippedFeatureCount As Long
 Private gInvalidPositionCount As Long
 Private gLonelyPositionCount As Long
@@ -433,17 +458,9 @@ Public Sub GenerateCMMDataset()
 
     If minimumCpk = 0 Then Exit Sub
 
-    featureShift = GetPercentageValue( _
-        "Enter the feature-to-feature mean variation." & vbCrLf & vbCrLf & _
-        "Recommended: 40" & vbCrLf & _
-        "0 = centred" & vbCrLf & _
-        "20 = subtle variation" & vbCrLf & _
-        "40 = moderate variation" & vbCrLf & _
-        "60 = stronger variation", _
-        "Feature mean variation", _
-        40)
-
-    If featureShift < 0 Then Exit Sub
+    'Feature means now follow from each feature's Cpk and shared tool/op
+    'offsets (see CP_SPREAD). Only concentricity axes still use a fixed shift.
+    featureShift = CONC_AXIS_SHIFT
 
     '-----------------------------------------------------------
     ' Warn before replacing existing output sheets
@@ -920,6 +937,11 @@ Private Sub GenerateProductData( _
     ReDim opRow(1 To numberOfRows)
     ReDim results(1 To numberOfRows, 1 To numberOfParts)
 
+    'Shared offset scores start afresh for each product.
+    gShareCount = 0
+    ReDim gShareKeys(1 To 1)
+    ReDim gShareScores(1 To 1)
+
     For i = 1 To numberOfRows
         featureNames(i) = CleanName(rawNames(i))
         lastWords(i) = LastWord(featureNames(i))
@@ -1134,9 +1156,10 @@ Private Sub GenerateProductData( _
                     gCastMode = (Not isDiameter) And IsCastFeature(featureNames(i))
 
                     If GenerateStandardFeature( _
-                            i, isDiameter, nominals, uppers, lowers, _
+                            i, isDiameter, featureNames(i), opRow(i), _
+                            nominals, uppers, lowers, _
                             results, numberOfParts, _
-                            minimumCpk, featureShift) Then
+                            minimumCpk) Then
 
                         gGeneratedFeatureCount = gGeneratedFeatureCount + 1
 
@@ -2557,13 +2580,14 @@ End Function
 Private Function GenerateStandardFeature( _
     ByVal rowIndex As Long, _
     ByVal isDiameter As Boolean, _
+    ByVal featureName As String, _
+    ByVal operationIndex As Long, _
     ByRef nominals As Variant, _
     ByRef uppers As Variant, _
     ByRef lowers As Variant, _
     ByRef results() As Variant, _
     ByVal numberOfParts As Long, _
-    ByVal minimumCpk As Double, _
-    ByVal featureShift As Double) As Boolean
+    ByVal minimumCpk As Double) As Boolean
 
     Dim nominal As Double
     Dim lowerSpec As Double
@@ -2585,6 +2609,12 @@ Private Function GenerateStandardFeature( _
     Dim spreadScale As Double
     Dim cpkGap As Double
     Dim bestGap As Double
+
+    Dim featureCp As Double
+    Dim offsetRoom As Double
+    Dim offsetFraction As Double
+    Dim offsetScore As Double
+    Dim halfBand As Double
 
     Dim partNumber As Long
     Dim attempt As Long
@@ -2621,10 +2651,36 @@ Private Function GenerateStandardFeature( _
 
     If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
 
-    'Each feature gets its own Cpk target at or above the requirement,
-    'and its own mean.
-    featureCpk = requiredCpk + CPK_SPREAD * Rnd()
-    processMean = GenerateFeatureMean(lowerSpec, upperSpec, featureShift)
+    'Spread capability Cp, then the off-centre room it leaves above the
+    'requirement. The shared tool/op score decides how much of that room is
+    'used, and on which side.
+    halfBand = (upperSpec - lowerSpec) / 2#
+    featureCp = requiredCpk + CP_SPREAD * FeatureCpDraw(isDiameter, operationIndex, _
+                                                        nominal, lowerSpec, upperSpec)
+    offsetRoom = 1# - requiredCpk / featureCp
+
+    offsetScore = FeatureOffsetScore(featureName, isDiameter, operationIndex, _
+                                     nominal, lowerSpec, upperSpec)
+
+    offsetFraction = offsetScore / OFFSET_SCORE_SCALE
+    If offsetFraction > 1# Then offsetFraction = 1#
+    If offsetFraction < -1# Then offsetFraction = -1#
+    offsetFraction = offsetFraction * offsetRoom
+
+    'Cpk that this Cp and offset give; a very capable process that sits near
+    'the centre is moved further off centre so its Cpk stays within the band.
+    featureCpk = featureCp * (1# - Abs(offsetFraction))
+
+    If featureCpk > requiredCpk + CPK_SPREAD Then
+        featureCpk = requiredCpk + CPK_SPREAD
+        If offsetFraction < 0 Then
+            offsetFraction = -(1# - featureCpk / featureCp)
+        Else
+            offsetFraction = 1# - featureCpk / featureCp
+        End If
+    End If
+
+    processMean = (lowerSpec + upperSpec) / 2# + offsetFraction * halfBand
 
     'Starting sigma from the NEARER spec limit; spreadScale then widens or
     'narrows it until the worst group (machine or machine+fixture) hits the target.
@@ -4123,14 +4179,133 @@ Private Function TryGetFeatureLimits( _
 
 End Function
 
-Private Function GenerateFeatureMean( _
+' Score (about standard normal) that sets where a feature sits in its
+' tolerance: negative = towards the lower limit, positive = upper.
+' Part of it is shared by the features cut with the same tool (diameters of
+' the same size and tolerance in the same op) or in the same op; bores lean
+' low (undersize) and outside diameters high (oversize).
+Private Function FeatureOffsetScore( _
+    ByVal featureName As String, _
+    ByVal isDiameter As Boolean, _
+    ByVal operationIndex As Long, _
+    ByVal nominal As Double, _
     ByVal lowerSpec As Double, _
-    ByVal upperSpec As Double, _
-    ByVal featureShift As Double) As Double
+    ByVal upperSpec As Double) As Double
 
-    GenerateFeatureMean = _
-        (lowerSpec + upperSpec) / 2# + _
-        (Rnd() - 0.5) * (upperSpec - lowerSpec) * featureShift
+    Dim shareKey As String
+    Dim shareFraction As Double
+    Dim score As Double
+
+    If gCastMode Then
+        shareKey = ""
+    ElseIf isDiameter Then
+        shareKey = ToolKey(operationIndex, nominal, lowerSpec, upperSpec)
+        shareFraction = OFFSET_SHARE_TOOL
+    ElseIf NumbersAreEqual(nominal, 0#) And NumbersAreEqual(lowerSpec, 0#) Then
+        shareKey = ""      'form feature (flatness, perpendicularity, ...)
+    Else
+        shareKey = "F|" & operationIndex
+        shareFraction = OFFSET_SHARE_OP
+    End If
+
+    If Len(shareKey) > 0 Then
+        score = shareFraction * SharedScore(shareKey) + _
+                Sqr(1# - shareFraction * shareFraction) * RandomStandardNormal()
+    Else
+        score = RandomStandardNormal()
+    End If
+
+    If isDiameter And Not gCastMode Then
+        If IsOutsideDiameter(featureName) Then
+            score = score + SAFE_SIDE_BIAS
+        Else
+            score = score - SAFE_SIDE_BIAS
+        End If
+    End If
+
+    FeatureOffsetScore = score
+
+End Function
+
+' Key of the tool that finishes a diameter: op + size + tolerance.
+Private Function ToolKey( _
+    ByVal operationIndex As Long, _
+    ByVal nominal As Double, _
+    ByVal lowerSpec As Double, _
+    ByVal upperSpec As Double) As String
+
+    ToolKey = "D|" & operationIndex & "|" & Format(nominal, "0.000") & _
+              "|" & Format(lowerSpec - nominal, "0.000") & _
+              "|" & Format(upperSpec - nominal, "0.000")
+
+End Function
+
+' Number from 0 to 1 that places the feature's Cp between the requirement
+' and requirement + CP_SPREAD. Diameters cut by the same tool get similar
+' numbers (OFFSET_SHARE_CP shared); everything else is uniform at random.
+Private Function FeatureCpDraw( _
+    ByVal isDiameter As Boolean, _
+    ByVal operationIndex As Long, _
+    ByVal nominal As Double, _
+    ByVal lowerSpec As Double, _
+    ByVal upperSpec As Double) As Double
+
+    Dim score As Double
+
+    If isDiameter And Not gCastMode Then
+        score = OFFSET_SHARE_CP * _
+                SharedScore("C|" & ToolKey(operationIndex, nominal, lowerSpec, upperSpec)) + _
+                Sqr(1# - OFFSET_SHARE_CP * OFFSET_SHARE_CP) * RandomStandardNormal()
+        'Logistic approximation of the normal distribution -> 0..1
+        FeatureCpDraw = 1# / (1# + Exp(-1.702 * score))
+    Else
+        FeatureCpDraw = Rnd()
+    End If
+
+End Function
+
+' Standard normal score shared by every feature with the same key
+' (drawn the first time the key is used in the current product).
+Private Function SharedScore(ByVal shareKey As String) As Double
+
+    Dim index As Long
+
+    For index = 1 To gShareCount
+        If gShareKeys(index) = shareKey Then
+            SharedScore = gShareScores(index)
+            Exit Function
+        End If
+    Next index
+
+    gShareCount = gShareCount + 1
+
+    If gShareCount > UBound(gShareKeys) Then
+        ReDim Preserve gShareKeys(1 To gShareCount * 2)
+        ReDim Preserve gShareScores(1 To gShareCount * 2)
+    End If
+
+    gShareKeys(gShareCount) = shareKey
+    gShareScores(gShareCount) = RandomStandardNormal()
+    SharedScore = gShareScores(gShareCount)
+
+End Function
+
+' True if the diameter name says it is an outside diameter (OD_NAME_PIECES).
+Private Function IsOutsideDiameter(ByVal featureName As String) As Boolean
+
+    Dim pieces() As String
+    Dim index As Long
+
+    pieces = Split(OD_NAME_PIECES, ",")
+
+    For index = LBound(pieces) To UBound(pieces)
+        If Len(pieces(index)) > 0 Then
+            If InStr(1, featureName, pieces(index), vbTextCompare) > 0 Then
+                IsOutsideDiameter = True
+                Exit Function
+            End If
+        End If
+    Next index
 
 End Function
 

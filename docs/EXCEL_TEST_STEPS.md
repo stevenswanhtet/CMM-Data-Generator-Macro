@@ -12,7 +12,7 @@ The code is unchanged. `src/CMMDataGenerator.bas` has Windows (CRLF) line ending
 1. Alt+F8 > `GenerateCMMDataset` > Run.
 2. Product: **3** (Both). Start and end dates: **two weeks** only, e.g. 01/12/2026 to 14/12/2026. Type dates as dd/mm/yyyy.
 3. For each product, select the feature names (that column only, no header), then any cell in the Nominal, Upper Tol and Lower Tol columns. Tolerances must be deviations from nominal.
-4. Minimum Cpk: 1.67. Mean variation: 40.
+4. Minimum Cpk: 1.67. (There is no longer a mean-variation prompt.)
 5. You should get the sheets TMH Data, CLH Data, TMH Check and CLH Check, then a summary box.
 
 ## 3. Things to check
