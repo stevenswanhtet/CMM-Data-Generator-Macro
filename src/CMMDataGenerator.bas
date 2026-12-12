@@ -84,9 +84,18 @@ Private Const MC_DATE_FORMAT As String = "dd\/mm\/yy"   ' MC_DATE is written as 
 
 ' ---------- Feature data settings ----------
 Private Const POSITION_MULTIPLIER As Double = 2#
-' TP groups: the axis spread is set from the feature's Cpk target, so the TP itself
-' uses its tolerance like any other feature (TP Cpk lands between the minimum and
-' minimum + CPK_SPREAD). Each axis is capped so no part can exceed the TP tolerance.
+' TP groups: the hole sits at a steady offset from nominal, so the TP runs at a level
+' (TP_LEVEL_MIN..MAX x tolerance) instead of piling up near zero. The spread around
+' that level is set so the TP Cpk lands between the minimum and minimum + CPK_SPREAD.
+' A TP is never above its tolerance (the offset is scaled back if it would be).
+Private Const TP_LEVEL_MIN As Double = 0.35        ' mean TP, as a share of the TP tolerance
+Private Const TP_LEVEL_MAX As Double = 0.6
+' Rare events (TP groups only):
+Private Const TP_STEP_PROBABILITY As Double = 0.02 ' chance per machine+fixture per day that the hole position steps (tool change / offset correction)
+Private Const TP_STEP_SIZE As Double = 1.2         ' size of a step, in axis sigmas (normal, any direction)
+Private Const TP_OUTLIER_PROBABILITY As Double = 0.005 ' chance a single part is an outlier
+Private Const TP_OUTLIER_MIN As Double = 2.5       ' outlier kick, in axis sigmas
+Private Const TP_OUTLIER_MAX As Double = 4#
 Private Const OUTPUT_DECIMALS As Long = 4          ' decimals stored in the results (the CMM reads 4 decimals)
 Private Const MAX_REJECTION_TRIES As Long = 1000   ' tries per random value
 Private Const MAX_ROW_TRIES As Long = 300          ' re-draws of a feature to reach the required Cpk
@@ -2625,8 +2634,17 @@ Private Function GeneratePositionGroup( _
     Dim standardDeviation As Double
 
     Dim deviation() As Double
+    Dim rawDeviation() As Double
     Dim coordinates() As Double
     Dim bestCoordinates() As Double
+    Dim direction(1 To MAX_TP_AXES) As Double
+    Dim tpLevel As Double
+    Dim axisSigma As Double
+    Dim fillSigma As Double
+    Dim steppedShare As Double
+    Dim radialValue As Double
+    Dim cpkGap As Double
+    Dim bestGap As Double
     Dim positions() As Double
     Dim bestPositions() As Double
 
@@ -2686,19 +2704,20 @@ Private Function GeneratePositionGroup( _
 
     Else
 
-        'Every axis within this limit keeps the TP inside its tolerance.
-        axisLimit = positionTolerance / (POSITION_MULTIPLIER * Sqr(CDbl(axisCount)))
+        'Largest radial offset a part may have (the TP is capped at the tolerance below).
+        axisLimit = positionTolerance / POSITION_MULTIPLIER
 
     End If
 
     If axisLimit <= 0 Then Exit Function
 
     ReDim deviation(1 To numberOfParts)
+    ReDim rawDeviation(1 To axisCount, 1 To numberOfParts)
     ReDim coordinates(1 To axisCount, 1 To numberOfParts)
     ReDim bestCoordinates(1 To axisCount, 1 To numberOfParts)
     ReDim positions(1 To numberOfParts)
     ReDim bestPositions(1 To numberOfParts)
-    bestCpk = -1E+30
+    bestGap = 1E+30
 
     If isConcentricity Then
 
@@ -2719,6 +2738,24 @@ Private Function GeneratePositionGroup( _
 
         featureCpk = requiredCpk + CPK_SPREAD * Rnd()
 
+        If Not isConcentricity Then
+
+            'Mean TP level for this feature, and the axis spread that gives
+            'featureCpk around it (TP sd ~ POSITION_MULTIPLIER x axis sigma when
+            'the offset dominates). Steps take part of the spread.
+            tpLevel = positionTolerance * _
+                (TP_LEVEL_MIN + (TP_LEVEL_MAX - TP_LEVEL_MIN) * Rnd())
+
+            axisSigma = (positionTolerance - tpLevel) / (3# * featureCpk) / POSITION_MULTIPLIER
+
+            steppedShare = 1# - (1# - TP_STEP_PROBABILITY) ^ (gTotalDays / 2#)
+            fillSigma = axisSigma / Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
+
+            'Direction of the hole's offset from nominal (fixed for the feature).
+            RandomUnitVector direction, axisCount
+
+        End If
+
         For axisNumber = 1 To axisCount
 
             If isConcentricity Then
@@ -2732,13 +2769,9 @@ Private Function GeneratePositionGroup( _
 
             Else
 
-                'TP = POSITION_MULTIPLIER x sigma x chi(axisCount). Choose the axis
-                'sigma so that (TP tolerance - mean TP) / (3 x sd TP) = featureCpk.
-                standardDeviation = positionTolerance / (POSITION_MULTIPLIER * _
-                    (ChiMean(axisCount) + 3# * featureCpk * ChiSd(axisCount)))
-
-                'Small stable offset of the axis centre (feature mean variation).
-                meanDeviation = (Rnd() - 0.5) * 2# * standardDeviation * featureShift
+                'Steady offset of the hole along its direction.
+                meanDeviation = tpLevel / POSITION_MULTIPLIER * direction(axisNumber)
+                standardDeviation = fillSigma
 
             End If
 
@@ -2750,12 +2783,46 @@ Private Function GeneratePositionGroup( _
                        meanDeviation, standardDeviation, False, True
 
             For partNumber = 1 To numberOfParts
-                coordinates(axisNumber, partNumber) = Round( _
-                    axisNominal(axisNumber) + deviation(partNumber), _
-                    OUTPUT_DECIMALS)
+                rawDeviation(axisNumber, partNumber) = deviation(partNumber)
             Next partNumber
 
         Next axisNumber
+
+        If Not isConcentricity Then
+
+            'Occasional steps per machine+fixture, and single outliers.
+            AddTpRareEvents rawDeviation, axisCount, numberOfParts, axisSigma
+
+            'Never above the TP tolerance: scale the offset back if needed.
+            For partNumber = 1 To numberOfParts
+
+                squaredSum = 0
+
+                For axisNumber = 1 To axisCount
+                    squaredSum = squaredSum + _
+                        rawDeviation(axisNumber, partNumber) * rawDeviation(axisNumber, partNumber)
+                Next axisNumber
+
+                radialValue = POSITION_MULTIPLIER * Sqr(squaredSum)
+
+                If radialValue > positionTolerance * 0.999 Then
+                    For axisNumber = 1 To axisCount
+                        rawDeviation(axisNumber, partNumber) = rawDeviation(axisNumber, partNumber) * _
+                            positionTolerance * 0.999 / radialValue
+                    Next axisNumber
+                End If
+
+            Next partNumber
+
+        End If
+
+        For partNumber = 1 To numberOfParts
+            For axisNumber = 1 To axisCount
+                coordinates(axisNumber, partNumber) = Round( _
+                    axisNominal(axisNumber) + rawDeviation(axisNumber, partNumber), _
+                    OUTPUT_DECIMALS)
+            Next axisNumber
+        Next partNumber
 
         For partNumber = 1 To numberOfParts
 
@@ -2780,22 +2847,32 @@ Private Function GeneratePositionGroup( _
         'TP has only an upper limit, so Cpk = (upper limit - mean) / 3 sigma.
         observedCpk = ObservedCpkUpper(positions, numberOfParts, positionTolerance)
 
-        If observedCpk >= requiredCpk Then
-            accepted = True
-            CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
-                      axisCount, numberOfParts
-            Exit For
+        'Distance from the accepted Cpk band. Concentricity: at or above the
+        'requirement. TP: between the requirement and requirement + CPK_SPREAD,
+        'so it does not come out far better than the target.
+        If observedCpk < requiredCpk Then
+            cpkGap = requiredCpk - observedCpk
+        ElseIf Not isConcentricity And observedCpk > requiredCpk + CPK_SPREAD Then
+            cpkGap = observedCpk - requiredCpk - CPK_SPREAD
+        Else
+            cpkGap = 0#
         End If
 
-        If observedCpk > bestCpk Then
+        If cpkGap < bestGap Then
+            bestGap = cpkGap
             bestCpk = observedCpk
             CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
                       axisCount, numberOfParts
         End If
 
+        If cpkGap = 0# Then
+            accepted = True
+            Exit For
+        End If
+
     Next attempt
 
-    If Not accepted Then gBelowMinCpk = gBelowMinCpk + 1
+    If bestCpk < requiredCpk Then gBelowMinCpk = gBelowMinCpk + 1
 
     For partNumber = 1 To numberOfParts
 
@@ -3453,27 +3530,93 @@ Private Function IsAxisWord(ByVal word As String) As Boolean
 
 End Function
 
-' Mean and standard deviation of the length of a vector of 1-3 independent
-' standard normal axes (chi distribution), used to size TP groups.
-Private Function ChiMean(ByVal axisCount As Long) As Double
+' Random direction: a unit vector with axisCount components.
+Private Sub RandomUnitVector(ByRef direction() As Double, ByVal axisCount As Long)
 
-    Select Case axisCount
-        Case 1: ChiMean = 0.797885
-        Case 2: ChiMean = 1.253314
-        Case Else: ChiMean = 1.595769
-    End Select
+    Dim axisNumber As Long
+    Dim vectorLength As Double
 
-End Function
+    Do
+        vectorLength = 0#
+        For axisNumber = 1 To axisCount
+            direction(axisNumber) = RandomStandardNormal()
+            vectorLength = vectorLength + direction(axisNumber) * direction(axisNumber)
+        Next axisNumber
+    Loop While vectorLength < 0.000001
 
-Private Function ChiSd(ByVal axisCount As Long) As Double
+    vectorLength = Sqr(vectorLength)
 
-    Select Case axisCount
-        Case 1: ChiSd = 0.60281
-        Case 2: ChiSd = 0.655136
-        Case Else: ChiSd = 0.67344
-    End Select
+    For axisNumber = 1 To axisCount
+        direction(axisNumber) = direction(axisNumber) / vectorLength
+    Next axisNumber
 
-End Function
+End Sub
+
+' Rare events for a TP group (see TP_STEP_ and TP_OUTLIER_ constants):
+'  - each machine + fixture can step to a new hole offset on any day
+'    (tool change or offset correction); the step holds until the next one;
+'  - single parts can be outliers, kicked a few sigmas in a random direction.
+Private Sub AddTpRareEvents( _
+    ByRef deviations() As Double, _
+    ByVal axisCount As Long, _
+    ByVal numberOfParts As Long, _
+    ByVal axisSigma As Double)
+
+    Dim stepOffset() As Double
+    Dim currentStep(1 To MAX_TP_AXES) As Double
+    Dim direction(1 To MAX_TP_AXES) As Double
+    Dim stationNumber As Long
+    Dim dayNumber As Long
+    Dim axisNumber As Long
+    Dim partNumber As Long
+    Dim kickSize As Double
+
+    ReDim stepOffset(1 To gStationCount, 0 To gTotalDays - 1, 1 To axisCount)
+
+    For stationNumber = 1 To gStationCount
+
+        For axisNumber = 1 To axisCount
+            currentStep(axisNumber) = 0#
+        Next axisNumber
+
+        For dayNumber = 0 To gTotalDays - 1
+
+            If Rnd() < TP_STEP_PROBABILITY Then
+                For axisNumber = 1 To axisCount
+                    currentStep(axisNumber) = TP_STEP_SIZE * axisSigma * RandomStandardNormal()
+                Next axisNumber
+            End If
+
+            For axisNumber = 1 To axisCount
+                stepOffset(stationNumber, dayNumber, axisNumber) = currentStep(axisNumber)
+            Next axisNumber
+
+        Next dayNumber
+
+    Next stationNumber
+
+    For partNumber = 1 To numberOfParts
+
+        For axisNumber = 1 To axisCount
+            deviations(axisNumber, partNumber) = deviations(axisNumber, partNumber) + _
+                stepOffset(gStation(partNumber), gDayIndex(partNumber), axisNumber)
+        Next axisNumber
+
+        If Rnd() < TP_OUTLIER_PROBABILITY Then
+
+            RandomUnitVector direction, axisCount
+            kickSize = (TP_OUTLIER_MIN + (TP_OUTLIER_MAX - TP_OUTLIER_MIN) * Rnd()) * axisSigma
+
+            For axisNumber = 1 To axisCount
+                deviations(axisNumber, partNumber) = deviations(axisNumber, partNumber) + _
+                    kickSize * direction(axisNumber)
+            Next axisNumber
+
+        End If
+
+    Next partNumber
+
+End Sub
 
 Private Function RandBetween(ByVal lowValue As Long, ByVal highValue As Long) As Long
 
