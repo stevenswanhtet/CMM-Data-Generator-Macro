@@ -88,12 +88,17 @@ Private Const POSITION_MULTIPLIER As Double = 2#
 ' (TP_LEVEL_MIN..MAX x tolerance) instead of piling up near zero. The spread around
 ' that level is set so the TP Cpk lands between the minimum and minimum + CPK_SPREAD.
 ' A TP is never above its tolerance (the offset is scaled back if it would be).
-Private Const TP_LEVEL_MIN As Double = 0.3         ' average TP over all fixtures, as a share of the TP tolerance
-Private Const TP_LEVEL_MAX As Double = 0.45
+Private Const TP_LEVEL_MIN As Double = 0.15        ' TP of the common hole offset (before fixture offsets), as a share of the TP tolerance
+Private Const TP_LEVEL_MAX As Double = 0.3
 Private Const TP_TARGET_SPREAD As Double = 0.3     ' TP Cpk target = minimum .. minimum + this (aims low, so the spread is as wide as allowed)
 Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its Cpk is between the minimum and minimum + this
-Private Const TP_FIXTURE_SPLIT As Double = 0.2     ' F1 average TP minus F2 average TP (+/- 30%), as a share of the TP tolerance
-Private Const TP_STATION_SPREAD As Double = 0.07   ' spread (sd) of each machine+fixture's own TP level, as a share of the TP tolerance
+' Every machine+fixture sits at its own hole position: an offset per fixture (F1, F2)
+' plus an own offset per machine+fixture, in any direction, sized to the TP tolerance.
+' With 0.1 the machine+fixture averages on one axis spread over about 0.4 x tolerance
+' (e.g. about 20 microns for a 0.05 TP).
+Private Const TP_FIXTURE_AXIS_SPREAD As Double = 0.05 ' sd per axis of the F1 / F2 offsets, as a share of the TP tolerance
+Private Const TP_STATION_AXIS_SPREAD As Double = 0.1  ' sd per axis of each machine+fixture's own offset, as a share of the TP tolerance
+Private Const TP_MAX_STATION_LEVEL As Double = 0.8    ' no machine+fixture averages a TP above this share of the tolerance
 ' Rare events (TP groups only):
 Private Const TP_STEP_PROBABILITY As Double = 0.02 ' chance per machine+fixture per day that the hole position steps (tool change / offset correction)
 Private Const TP_STEP_SIZE As Double = 0.8         ' size of a step, in axis sigmas (normal, any direction)
@@ -2730,8 +2735,10 @@ Private Function GeneratePositionGroup( _
     Dim spreadScale As Double
     Dim groupIds() As Long
     Dim groupCount As Long
-    Dim fixtureOffset(1 To 2) As Double
-    Dim stationLevel() As Double
+    Dim fixtureOffset(1 To 2, 1 To MAX_TP_AXES) As Double
+    Dim stationOffset() As Double
+    Dim totalOffset(1 To MAX_TP_AXES) As Double
+    Dim fixtureNumber As Long
     Dim stationNumber As Long
     Dim levelShift As Double
     Dim positions() As Double
@@ -2833,23 +2840,45 @@ Private Function GeneratePositionGroup( _
 
         RandomUnitVector direction, axisCount
 
-        'Steady TP level per fixture: an F1-versus-F2 split plus an own level
-        'for every machine + fixture (axis units = TP / POSITION_MULTIPLIER).
-        fixtureOffset(1) = positionTolerance * TP_FIXTURE_SPLIT * (0.7 + 0.6 * Rnd()) / _
-                           (2# * POSITION_MULTIPLIER)
-        If Rnd() < 0.5 Then fixtureOffset(1) = -fixtureOffset(1)
-        fixtureOffset(2) = -fixtureOffset(1)
+        'Own hole position per fixture and per machine + fixture (axis units).
+        For fixtureNumber = 1 To 2
+            For axisNumber = 1 To axisCount
+                fixtureOffset(fixtureNumber, axisNumber) = positionTolerance * _
+                    TP_FIXTURE_AXIS_SPREAD * RandomStandardNormal()
+            Next axisNumber
+        Next fixtureNumber
 
-        ReDim stationLevel(1 To gStationCount)
+        ReDim stationOffset(1 To gStationCount, 1 To axisCount)
         highestLevel = 0#
 
         For stationNumber = 1 To gStationCount
 
-            stationLevel(stationNumber) = positionTolerance * TP_STATION_SPREAD / _
-                                          POSITION_MULTIPLIER * RandomStandardNormal()
+            fixtureNumber = ((stationNumber - 1) Mod 2) + 1
+            squaredSum = 0#
 
-            levelShift = tpLevel + POSITION_MULTIPLIER * _
-                (fixtureOffset(((stationNumber - 1) Mod 2) + 1) + stationLevel(stationNumber))
+            For axisNumber = 1 To axisCount
+                stationOffset(stationNumber, axisNumber) = positionTolerance * _
+                    TP_STATION_AXIS_SPREAD * RandomStandardNormal()
+                totalOffset(axisNumber) = tpLevel / POSITION_MULTIPLIER * direction(axisNumber) + _
+                    fixtureOffset(fixtureNumber, axisNumber) + stationOffset(stationNumber, axisNumber)
+                squaredSum = squaredSum + totalOffset(axisNumber) * totalOffset(axisNumber)
+            Next axisNumber
+
+            levelShift = POSITION_MULTIPLIER * Sqr(squaredSum)   'average TP of this machine + fixture
+
+            'Too close to the limit: pull this machine + fixture back towards nominal.
+            If levelShift > TP_MAX_STATION_LEVEL * positionTolerance Then
+
+                For axisNumber = 1 To axisCount
+                    stationOffset(stationNumber, axisNumber) = _
+                        totalOffset(axisNumber) * TP_MAX_STATION_LEVEL * positionTolerance / levelShift _
+                        - tpLevel / POSITION_MULTIPLIER * direction(axisNumber) _
+                        - fixtureOffset(fixtureNumber, axisNumber)
+                Next axisNumber
+
+                levelShift = TP_MAX_STATION_LEVEL * positionTolerance
+
+            End If
 
             If levelShift > highestLevel Then highestLevel = levelShift
 
@@ -2909,12 +2938,10 @@ Private Function GeneratePositionGroup( _
 
             For partNumber = 1 To numberOfParts
 
-                levelShift = fixtureOffset(gFixture(partNumber)) + _
-                             stationLevel(gStation(partNumber))
-
                 For axisNumber = 1 To axisCount
-                    rawDeviation(axisNumber, partNumber) = _
-                        rawDeviation(axisNumber, partNumber) + levelShift * direction(axisNumber)
+                    rawDeviation(axisNumber, partNumber) = rawDeviation(axisNumber, partNumber) + _
+                        fixtureOffset(gFixture(partNumber), axisNumber) + _
+                        stationOffset(gStation(partNumber), axisNumber)
                 Next axisNumber
 
             Next partNumber
@@ -3728,7 +3755,9 @@ Private Function CompactGroupIds( _
 
 End Function
 
-' Lowest Cpk among the groups that have at least MIN_GROUP_PARTS values.
+' Lowest Cpk among the groups. Groups with at least MIN_GROUP_PARTS values use
+' their own sigma; smaller groups (2+ values) use their own mean with the pooled
+' within-group sigma, so short runs are still judged per group.
 ' upperOnly: Cpk = (upper - mean) / 3 sigma (TP, concentricity).
 ' If no group has enough values, the Cpk of all values is returned.
 ' 1E+30 means "cannot be judged" (fewer than 2 values or no spread).
@@ -3754,6 +3783,10 @@ Private Function GroupMinimumCpk( _
     Dim totalSquares As Double
     Dim shift As Double
     Dim shiftedValue As Double
+    Dim pooledSquares As Double
+    Dim pooledFreedom As Long
+    Dim meanValue As Double
+    Dim sigma As Double
 
     lowestCpk = 1E+30
 
@@ -3783,6 +3816,15 @@ Private Function GroupMinimumCpk( _
 
     Next index
 
+    'Pooled within-group variation (used for groups too small for their own sigma).
+    For groupNumber = 1 To groupCount
+        If groupN(groupNumber) >= 2 Then
+            pooledSquares = pooledSquares + groupSquares(groupNumber) - _
+                groupSum(groupNumber) * groupSum(groupNumber) / groupN(groupNumber)
+            pooledFreedom = pooledFreedom + groupN(groupNumber) - 1
+        End If
+    Next groupNumber
+
     For groupNumber = 1 To groupCount
 
         If groupN(groupNumber) >= MIN_GROUP_PARTS Then
@@ -3791,6 +3833,22 @@ Private Function GroupMinimumCpk( _
             groupCpk = CpkFromSums(groupN(groupNumber), groupSum(groupNumber), _
                                    groupSquares(groupNumber), upperOnly, _
                                    lowerLimit - shift, upperLimit - shift)
+
+            If groupCpk < lowestCpk Then lowestCpk = groupCpk
+
+        ElseIf groupN(groupNumber) >= 2 And pooledFreedom > 0 And pooledSquares > 1E-20 Then
+
+            'Small group: its own mean with the pooled within-group sigma.
+            judged = True
+            meanValue = groupSum(groupNumber) / groupN(groupNumber)
+            sigma = Sqr(pooledSquares / pooledFreedom)
+
+            If upperOnly Then
+                groupCpk = (upperLimit - shift - meanValue) / (3# * sigma)
+            Else
+                groupCpk = MinimumValue(upperLimit - shift - meanValue, _
+                                        meanValue - (lowerLimit - shift)) / (3# * sigma)
+            End If
 
             If groupCpk < lowestCpk Then lowestCpk = groupCpk
 
