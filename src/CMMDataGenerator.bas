@@ -88,15 +88,15 @@ Private Const POSITION_MULTIPLIER As Double = 2#
 ' (TP_LEVEL_MIN..MAX x tolerance) instead of piling up near zero. The spread around
 ' that level is set so the TP Cpk lands between the minimum and minimum + CPK_SPREAD.
 ' A TP is never above its tolerance (the offset is scaled back if it would be).
-Private Const TP_LEVEL_MIN As Double = 0.35        ' mean TP, as a share of the TP tolerance
-Private Const TP_LEVEL_MAX As Double = 0.6
+Private Const TP_LEVEL_MIN As Double = 0.3         ' average TP over all fixtures, as a share of the TP tolerance
+Private Const TP_LEVEL_MAX As Double = 0.45
 Private Const TP_TARGET_SPREAD As Double = 0.3     ' TP Cpk target = minimum .. minimum + this (aims low, so the spread is as wide as allowed)
 Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its Cpk is between the minimum and minimum + this
-Private Const TP_FIXTURE_SHARE As Double = 0.9     ' share of the TP spread that is fixture-to-fixture (steady TP level per fixture);
-                                                   ' half is an F1-versus-F2 split, half differs per machine+fixture
+Private Const TP_FIXTURE_SPLIT As Double = 0.2     ' F1 average TP minus F2 average TP (+/- 30%), as a share of the TP tolerance
+Private Const TP_STATION_SPREAD As Double = 0.07   ' spread (sd) of each machine+fixture's own TP level, as a share of the TP tolerance
 ' Rare events (TP groups only):
 Private Const TP_STEP_PROBABILITY As Double = 0.02 ' chance per machine+fixture per day that the hole position steps (tool change / offset correction)
-Private Const TP_STEP_SIZE As Double = 1.2         ' size of a step, in axis sigmas (normal, any direction)
+Private Const TP_STEP_SIZE As Double = 0.8         ' size of a step, in axis sigmas (normal, any direction)
 Private Const TP_OUTLIER_PROBABILITY As Double = 0.005 ' chance a single part is an outlier
 Private Const TP_OUTLIER_MIN As Double = 2.5       ' outlier kick, in axis sigmas
 Private Const TP_OUTLIER_MAX As Double = 4#
@@ -196,6 +196,16 @@ Private Const FIRST_OP_NAME_PIECES As String = "MX_,MY_,MZ_,MZ1,MZ2,MZ3,-MX ,-MY
 Private Const LAST_OP_NAME_PIECES As String = "DATUM_C,DATUM_W,DATUM_X,DATUM C,DATUM W,DATUM X"
 
 ' ---------- Cpk settings ----------
+' The minimum Cpk applies to EACH group of parts, not to the whole run:
+'   hole positions, TP, concentricity and other features -> each machine+fixture
+'   diameters -> each machine (both fixtures together)
+'   cast features, temperatures -> all parts
+' Groups with fewer than MIN_GROUP_PARTS parts are not judged; if no group has
+' enough parts, the Cpk of all parts is used.
+Private Const MIN_GROUP_PARTS As Long = 8
+Private Const GROUP_ALL As Long = 0
+Private Const GROUP_STATION As Long = 1
+Private Const GROUP_MACHINE As Long = 2
 Private Const CPK_SPREAD As Double = 1#            ' feature Cpk = requirement .. requirement + this
 
 ' Tier table for tight tolerances: "band:Cpk" pairs, smallest band first.
@@ -280,6 +290,7 @@ Private gMachineOp() As Long               ' machine of each part for each opera
 Private gFixtureOp() As Long               ' fixture of each part for each operation
 Private gMachineCountOp(1 To 3) As Long    ' machines per operation
 Private gRowOp() As String                 ' finishing operation of each feature row (for the check report)
+Private gRowOpIndex() As Long              ' same, as operation index (1 = last op)
 Private gDie() As Long                     ' die number of each part
 Private gCastMode As Boolean               ' True while a cast feature is generated
 Private gTotalDays As Long                 ' number of production days
@@ -902,6 +913,7 @@ Private Sub GenerateProductData( _
     ReDim groupAxisCount(1 To numberOfRows)
     ReDim gRowType(1 To numberOfRows)
     ReDim gRowOp(1 To numberOfRows)
+    ReDim gRowOpIndex(1 To numberOfRows)
     ReDim opRow(1 To numberOfRows)
     ReDim results(1 To numberOfRows, 1 To numberOfParts)
 
@@ -909,6 +921,7 @@ Private Sub GenerateProductData( _
         featureNames(i) = CleanName(rawNames(i))
         lastWords(i) = LastWord(featureNames(i))
         opRow(i) = FinishingOpIndex(featureNames(i), isTransmission)
+        gRowOpIndex(i) = opRow(i)
     Next i
 
     '-----------------------------------------------------------
@@ -1367,7 +1380,7 @@ Private Sub WriteCheckReport( _
     ByVal minimumCpk As Double)
 
     Const HEADER_ROW As Long = 7
-    Const COLUMN_COUNT As Long = 19
+    Const COLUMN_COUNT As Long = 21
 
     Dim ws As Worksheet
     Dim outData() As Variant
@@ -1414,6 +1427,12 @@ Private Sub WriteCheckReport( _
     Dim lowCount As Long
     Dim outOfSpecFeatures As Long
     Dim kindText As String
+    Dim groupValues() As Double
+    Dim groupIds() As Long
+    Dim partGroupIds() As Long
+    Dim groupCount As Long
+    Dim groupKind As Long
+    Dim worstCpk As Double
 
     numberOfFeatures = UBound(results, 1)
     numberOfParts = UBound(parts)
@@ -1439,6 +1458,8 @@ Private Sub WriteCheckReport( _
     outData(HEADER_ROW, 17) = "Fixture 2 mean"
     outData(HEADER_ROW, 18) = "F1 - F2"
     outData(HEADER_ROW, 19) = "Finished in"
+    outData(HEADER_ROW, 20) = "Worst group Cpk"
+    outData(HEADER_ROW, 21) = "Cpk per"
 
     For featureNumber = 1 To numberOfFeatures
 
@@ -1446,6 +1467,9 @@ Private Sub WriteCheckReport( _
         kind = gRowType(featureNumber)
 
         If Len(kind) > 0 Then
+
+            'Machine / fixture of the operation that finishes this feature.
+            UseOperation gRowOpIndex(featureNumber)
 
             outData(rowNumber, 1) = CleanName(rawNames(featureNumber))
             outData(rowNumber, 2) = kind
@@ -1601,6 +1625,29 @@ Private Sub WriteCheckReport( _
                                                 meanValue - lowerSpec) / (3# * sigma)
                     End If
 
+                    'Worst group: machine for diameters, machine + fixture for
+                    'positions and other features, all parts for cast/temperature.
+                    Select Case kind
+                        Case "Diameter": groupKind = GROUP_MACHINE
+                        Case "Cast (die)", "Temperature": groupKind = GROUP_ALL
+                        Case Else: groupKind = GROUP_STATION
+                    End Select
+
+                    groupCount = BuildGroupIds(groupKind, partGroupIds, numberOfParts)
+                    groupIds = CompactGroupIds(results, featureNumber, numberOfParts, _
+                                               partGroupIds, groupValues)
+
+                    worstCpk = GroupMinimumCpk(groupValues, groupIds, n, groupCount, _
+                                               isUpperOnly, lowerSpec, upperSpec)
+
+                    If worstCpk < 1E+29 Then outData(rowNumber, 20) = worstCpk
+
+                    Select Case groupKind
+                        Case GROUP_MACHINE: outData(rowNumber, 21) = "Machine"
+                        Case GROUP_STATION: outData(rowNumber, 21) = "Machine + fixture"
+                        Case Else: outData(rowNumber, 21) = "All parts"
+                    End Select
+
                     Select Case kind
 
                         Case "Concentricity"
@@ -1619,7 +1666,7 @@ Private Sub WriteCheckReport( _
 
                         featuresChecked = featuresChecked + 1
 
-                        If cpkValue >= requiredCpk - 0.005 Then
+                        If worstCpk >= requiredCpk - 0.005 Then
                             statusText = "OK"
                         Else
                             statusText = "LOW"
@@ -1646,12 +1693,17 @@ Private Sub WriteCheckReport( _
 
     Next featureNumber
 
+    UseOperation 1
+
     outData(1, 1) = "CHECK REPORT - " & sheetName
     outData(2, 1) = "Parts: " & numberOfParts & "    Features reported: " & _
                     featuresChecked & " with a Cpk requirement"
-    outData(3, 1) = "Cpk below its requirement: " & lowCount
+    outData(3, 1) = "Worst machine / machine+fixture Cpk below its requirement: " & lowCount
     outData(4, 1) = "Features with parts out of spec: " & outOfSpecFeatures
-    outData(5, 1) = "Cpk uses the upper limit only for TP and concentricity rows; " & _
+    outData(5, 1) = "Cpk status is judged on the worst group: each machine for diameters, " & _
+                    "each machine+fixture for other features (groups of " & MIN_GROUP_PARTS & _
+                    "+ parts; all parts if none). The Cpk column is all parts together. " & _
+                    "Cpk uses the upper limit only for TP and concentricity rows; " & _
                     "axis rows have no Cpk requirement. Trend = straight-line change " & _
                     "over the run in sigma (Rising/Falling above " & _
                     Format(TREND_FLAT_LIMIT, "0.0") & ")."
@@ -1668,6 +1720,8 @@ Private Sub WriteCheckReport( _
              ws.Cells(HEADER_ROW + numberOfFeatures, 14)).NumberFormat = "0.00"
     ws.Range(ws.Cells(HEADER_ROW + 1, 16), _
              ws.Cells(HEADER_ROW + numberOfFeatures, 18)).NumberFormat = "0.0000"
+    ws.Range(ws.Cells(HEADER_ROW + 1, 20), _
+             ws.Cells(HEADER_ROW + numberOfFeatures, 20)).NumberFormat = "0.00"
 
     ws.Range(ws.Cells(1, 1), ws.Cells(1, 1)).Font.Bold = True
     ws.Range(ws.Cells(HEADER_ROW, 1), ws.Cells(HEADER_ROW, COLUMN_COUNT)).Font.Bold = True
@@ -2520,6 +2574,12 @@ Private Function GenerateStandardFeature( _
     Dim observedCpk As Double
     Dim bestCpk As Double
     Dim accepted As Boolean
+    Dim groupIds() As Long
+    Dim groupCount As Long
+    Dim groupKind As Long
+    Dim spreadScale As Double
+    Dim cpkGap As Double
+    Dim bestGap As Double
 
     Dim partNumber As Long
     Dim attempt As Long
@@ -2548,7 +2608,7 @@ Private Function GenerateStandardFeature( _
 
     ReDim series(1 To numberOfParts)
     ReDim bestSeries(1 To numberOfParts)
-    bestCpk = -1E+30
+    bestGap = 1E+30
 
     'Required Cpk = the minimum, or lower if the tier table says so
     'for this tolerance band.
@@ -2556,48 +2616,64 @@ Private Function GenerateStandardFeature( _
 
     If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
 
+    'Each feature gets its own Cpk target at or above the requirement,
+    'and its own mean.
+    featureCpk = requiredCpk + CPK_SPREAD * Rnd()
+    processMean = GenerateFeatureMean(lowerSpec, upperSpec, featureShift)
+
+    'Starting sigma from the NEARER spec limit; spreadScale then widens or
+    'narrows it until the worst group (machine or machine+fixture) hits the target.
+    standardDeviation = MinimumValue( _
+        processMean - lowerSpec, _
+        upperSpec - processMean) / (3# * featureCpk)
+
+    If standardDeviation <= 0 Then
+        standardDeviation = (upperSpec - lowerSpec) / (6# * featureCpk)
+    End If
+
+    If gCastMode Then
+        groupKind = GROUP_ALL
+    ElseIf isDiameter Then
+        groupKind = GROUP_MACHINE
+    Else
+        groupKind = GROUP_STATION
+    End If
+
+    groupCount = BuildGroupIds(groupKind, groupIds, numberOfParts)
+    spreadScale = 1#
+
     For attempt = 1 To MAX_ROW_TRIES
 
-        'Each feature gets its own Cpk target at or above the requirement.
-        featureCpk = requiredCpk + CPK_SPREAD * Rnd()
-
-        processMean = GenerateFeatureMean(lowerSpec, upperSpec, featureShift)
-
-        'Total sigma is set from the NEARER spec limit.
-        standardDeviation = MinimumValue( _
-            processMean - lowerSpec, _
-            upperSpec - processMean) / (3# * featureCpk)
-
-        If standardDeviation <= 0 Then
-            standardDeviation = (upperSpec - lowerSpec) / (6# * featureCpk)
-        End If
-
         FillSeries series, numberOfParts, lowerSpec, upperSpec, _
-                   processMean, standardDeviation, isDiameter, False
+                   processMean, standardDeviation * spreadScale, isDiameter, False
 
         For partNumber = 1 To numberOfParts
             series(partNumber) = RoundWithinLimits( _
                 series(partNumber), lowerSpec, upperSpec)
         Next partNumber
 
-        'Cpk calculated from the generated parts themselves.
-        observedCpk = ObservedCpkTwoSided(series, numberOfParts, _
-                                          lowerSpec, upperSpec)
+        'Cpk of the worst group, calculated from the generated parts themselves.
+        observedCpk = GroupMinimumCpk(series, groupIds, numberOfParts, groupCount, _
+                                      False, lowerSpec, upperSpec)
 
-        If observedCpk >= requiredCpk Then
-            accepted = True
-            CopySeries series, bestSeries, numberOfParts
-            Exit For
-        End If
+        cpkGap = CpkBandGap(observedCpk, requiredCpk, CPK_SPREAD)
 
-        If observedCpk > bestCpk Then
+        If cpkGap < bestGap Then
+            bestGap = cpkGap
             bestCpk = observedCpk
             CopySeries series, bestSeries, numberOfParts
         End If
 
+        If cpkGap = 0# Then
+            accepted = True
+            Exit For
+        End If
+
+        spreadScale = NextSpreadScale(spreadScale, observedCpk, featureCpk)
+
     Next attempt
 
-    If Not accepted Then gBelowMinCpk = gBelowMinCpk + 1
+    If bestCpk < requiredCpk Then gBelowMinCpk = gBelowMinCpk + 1
 
     For partNumber = 1 To numberOfParts
         results(rowIndex, partNumber) = bestSeries(partNumber)
@@ -2649,7 +2725,11 @@ Private Function GeneratePositionGroup( _
     Dim radialValue As Double
     Dim cpkGap As Double
     Dim bestGap As Double
-    Dim fixtureSigma As Double
+    Dim baseAxisSigma As Double
+    Dim highestLevel As Double
+    Dim spreadScale As Double
+    Dim groupIds() As Long
+    Dim groupCount As Long
     Dim fixtureOffset(1 To 2) As Double
     Dim stationLevel() As Double
     Dim stationNumber As Long
@@ -2728,6 +2808,9 @@ Private Function GeneratePositionGroup( _
     ReDim bestPositions(1 To numberOfParts)
     bestGap = 1E+30
 
+    'The minimum Cpk applies to each machine + fixture.
+    groupCount = BuildGroupIds(GROUP_STATION, groupIds, numberOfParts)
+
     If isConcentricity Then
 
         'Fixed minimum Cpk, and more level difference between the fixtures.
@@ -2741,6 +2824,44 @@ Private Function GeneratePositionGroup( _
 
         If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
 
+        '--- Set once per TP feature ---
+        featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
+
+        'Average TP level, and the direction of the hole's offset from nominal.
+        tpLevel = positionTolerance * _
+            (TP_LEVEL_MIN + (TP_LEVEL_MAX - TP_LEVEL_MIN) * Rnd())
+
+        RandomUnitVector direction, axisCount
+
+        'Steady TP level per fixture: an F1-versus-F2 split plus an own level
+        'for every machine + fixture (axis units = TP / POSITION_MULTIPLIER).
+        fixtureOffset(1) = positionTolerance * TP_FIXTURE_SPLIT * (0.7 + 0.6 * Rnd()) / _
+                           (2# * POSITION_MULTIPLIER)
+        If Rnd() < 0.5 Then fixtureOffset(1) = -fixtureOffset(1)
+        fixtureOffset(2) = -fixtureOffset(1)
+
+        ReDim stationLevel(1 To gStationCount)
+        highestLevel = 0#
+
+        For stationNumber = 1 To gStationCount
+
+            stationLevel(stationNumber) = positionTolerance * TP_STATION_SPREAD / _
+                                          POSITION_MULTIPLIER * RandomStandardNormal()
+
+            levelShift = tpLevel + POSITION_MULTIPLIER * _
+                (fixtureOffset(((stationNumber - 1) Mod 2) + 1) + stationLevel(stationNumber))
+
+            If levelShift > highestLevel Then highestLevel = levelShift
+
+        Next stationNumber
+
+        'Spread inside one fixture: the highest fixture just meets featureCpk.
+        baseAxisSigma = MaximumValue(positionTolerance - highestLevel, 0.1 * positionTolerance) / _
+                        (3# * featureCpk) / POSITION_MULTIPLIER
+
+        steppedShare = 1# - (1# - TP_STEP_PROBABILITY) ^ (gTotalDays / 2#)
+        spreadScale = 1#
+
     End If
 
     For attempt = 1 To MAX_ROW_TRIES
@@ -2748,39 +2869,8 @@ Private Function GeneratePositionGroup( _
         If isConcentricity Then
             featureCpk = requiredCpk + CPK_SPREAD * Rnd()
         Else
-            featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
-        End If
-
-        If Not isConcentricity Then
-
-            'Mean TP level for this feature, and the axis spread that gives
-            'featureCpk around it (TP sd ~ POSITION_MULTIPLIER x axis sigma when
-            'the offset dominates). Steps take part of the spread.
-            tpLevel = positionTolerance * _
-                (TP_LEVEL_MIN + (TP_LEVEL_MAX - TP_LEVEL_MIN) * Rnd())
-
-            axisSigma = (positionTolerance - tpLevel) / (3# * featureCpk) / POSITION_MULTIPLIER
-
-            steppedShare = 1# - (1# - TP_STEP_PROBABILITY) ^ (gTotalDays / 2#)
-            fillSigma = axisSigma * Sqr(1# - TP_FIXTURE_SHARE) / _
-                        Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
-
-            'Steady TP level per fixture: an F1-versus-F2 split plus an own
-            'level for every machine + fixture (moves the hole along its offset).
-            fixtureSigma = axisSigma * Sqr(TP_FIXTURE_SHARE / 2#)
-            fixtureOffset(1) = fixtureSigma * (0.7 + 0.6 * Rnd())
-            If Rnd() < 0.5 Then fixtureOffset(1) = -fixtureOffset(1)
-            fixtureOffset(2) = -fixtureOffset(1)
-
-            ReDim stationLevel(1 To gStationCount)
-
-            For stationNumber = 1 To gStationCount
-                stationLevel(stationNumber) = fixtureSigma * RandomStandardNormal()
-            Next stationNumber
-
-            'Direction of the hole's offset from nominal (fixed for the feature).
-            RandomUnitVector direction, axisCount
-
+            axisSigma = baseAxisSigma * spreadScale
+            fillSigma = axisSigma / Sqr(1# + TP_STEP_SIZE * TP_STEP_SIZE * steppedShare)
         End If
 
         For axisNumber = 1 To axisCount
@@ -2883,18 +2973,18 @@ Private Function GeneratePositionGroup( _
 
         Next partNumber
 
-        'TP has only an upper limit, so Cpk = (upper limit - mean) / 3 sigma.
-        observedCpk = ObservedCpkUpper(positions, numberOfParts, positionTolerance)
+        'TP has only an upper limit, so Cpk = (upper limit - mean) / 3 sigma,
+        'taken for the worst machine + fixture.
+        observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
+                                      True, 0#, positionTolerance)
 
         'Distance from the accepted Cpk band. Concentricity: at or above the
         'requirement. TP: between the requirement and requirement + TP_CPK_BAND,
         'so it does not come out far better than the target.
-        If observedCpk < requiredCpk Then
-            cpkGap = requiredCpk - observedCpk
-        ElseIf Not isConcentricity And observedCpk > requiredCpk + TP_CPK_BAND Then
-            cpkGap = observedCpk - requiredCpk - TP_CPK_BAND
+        If isConcentricity Then
+            cpkGap = CpkBandGap(observedCpk, requiredCpk, 1E+30)
         Else
-            cpkGap = 0#
+            cpkGap = CpkBandGap(observedCpk, requiredCpk, TP_CPK_BAND)
         End If
 
         If cpkGap < bestGap Then
@@ -2907,6 +2997,10 @@ Private Function GeneratePositionGroup( _
         If cpkGap = 0# Then
             accepted = True
             Exit For
+        End If
+
+        If Not isConcentricity Then
+            spreadScale = NextSpreadScale(spreadScale, observedCpk, featureCpk)
         End If
 
     Next attempt
@@ -3566,6 +3660,221 @@ Private Function IsAxisWord(ByVal word As String) As Boolean
     IsAxisWord = _
         InStr(1, "," & AXIS_WORDS & ",", "," & word & ",", _
               vbTextCompare) > 0
+
+End Function
+
+' Group number of every part: machine + fixture (GROUP_STATION), machine
+' (GROUP_MACHINE) or 1 for all parts (GROUP_ALL), for the current operation.
+' Returns the number of groups.
+Private Function BuildGroupIds( _
+    ByVal groupKind As Long, _
+    ByRef groupIds() As Long, _
+    ByVal numberOfParts As Long) As Long
+
+    Dim partNumber As Long
+
+    ReDim groupIds(1 To numberOfParts)
+
+    For partNumber = 1 To numberOfParts
+        Select Case groupKind
+            Case GROUP_STATION: groupIds(partNumber) = gStation(partNumber)
+            Case GROUP_MACHINE: groupIds(partNumber) = gMachine(partNumber)
+            Case Else: groupIds(partNumber) = 1
+        End Select
+    Next partNumber
+
+    Select Case groupKind
+        Case GROUP_STATION: BuildGroupIds = gStationCount
+        Case GROUP_MACHINE: BuildGroupIds = gMachineCount
+        Case Else: BuildGroupIds = 1
+    End Select
+
+End Function
+
+' The numeric results of one row (errors and blanks left out) with the group
+' number of each; returns the group numbers, fills values().
+Private Function CompactGroupIds( _
+    ByRef results() As Variant, _
+    ByVal rowIndex As Long, _
+    ByVal numberOfParts As Long, _
+    ByRef partGroupIds() As Long, _
+    ByRef values() As Double) As Long()
+
+    Dim compactIds() As Long
+    Dim partNumber As Long
+    Dim valueCount As Long
+
+    ReDim compactIds(1 To numberOfParts)
+    ReDim values(1 To numberOfParts)
+
+    For partNumber = 1 To numberOfParts
+
+        If Not IsError(results(rowIndex, partNumber)) Then
+
+            If IsNumeric(results(rowIndex, partNumber)) _
+               And Not IsEmpty(results(rowIndex, partNumber)) Then
+
+                valueCount = valueCount + 1
+                values(valueCount) = CDbl(results(rowIndex, partNumber))
+                compactIds(valueCount) = partGroupIds(partNumber)
+
+            End If
+
+        End If
+
+    Next partNumber
+
+    CompactGroupIds = compactIds
+
+End Function
+
+' Lowest Cpk among the groups that have at least MIN_GROUP_PARTS values.
+' upperOnly: Cpk = (upper - mean) / 3 sigma (TP, concentricity).
+' If no group has enough values, the Cpk of all values is returned.
+' 1E+30 means "cannot be judged" (fewer than 2 values or no spread).
+Private Function GroupMinimumCpk( _
+    ByRef values() As Double, _
+    ByRef groupIds() As Long, _
+    ByVal valueCount As Long, _
+    ByVal groupCount As Long, _
+    ByVal upperOnly As Boolean, _
+    ByVal lowerLimit As Double, _
+    ByVal upperLimit As Double) As Double
+
+    Dim groupN() As Long
+    Dim groupSum() As Double
+    Dim groupSquares() As Double
+    Dim index As Long
+    Dim groupNumber As Long
+    Dim groupCpk As Double
+    Dim lowestCpk As Double
+    Dim judged As Boolean
+    Dim totalN As Long
+    Dim totalSum As Double
+    Dim totalSquares As Double
+    Dim shift As Double
+    Dim shiftedValue As Double
+
+    lowestCpk = 1E+30
+
+    'Work with values relative to the first one (keeps the sums of squares accurate).
+    If valueCount >= 1 Then shift = values(1)
+
+    If groupCount < 1 Then groupCount = 1
+
+    ReDim groupN(1 To groupCount)
+    ReDim groupSum(1 To groupCount)
+    ReDim groupSquares(1 To groupCount)
+
+    For index = 1 To valueCount
+
+        groupNumber = groupIds(index)
+        If groupNumber < 1 Or groupNumber > groupCount Then groupNumber = 1
+
+        shiftedValue = values(index) - shift
+
+        groupN(groupNumber) = groupN(groupNumber) + 1
+        groupSum(groupNumber) = groupSum(groupNumber) + shiftedValue
+        groupSquares(groupNumber) = groupSquares(groupNumber) + shiftedValue * shiftedValue
+
+        totalN = totalN + 1
+        totalSum = totalSum + shiftedValue
+        totalSquares = totalSquares + shiftedValue * shiftedValue
+
+    Next index
+
+    For groupNumber = 1 To groupCount
+
+        If groupN(groupNumber) >= MIN_GROUP_PARTS Then
+
+            judged = True
+            groupCpk = CpkFromSums(groupN(groupNumber), groupSum(groupNumber), _
+                                   groupSquares(groupNumber), upperOnly, _
+                                   lowerLimit - shift, upperLimit - shift)
+
+            If groupCpk < lowestCpk Then lowestCpk = groupCpk
+
+        End If
+
+    Next groupNumber
+
+    If Not judged Then
+        lowestCpk = CpkFromSums(totalN, totalSum, totalSquares, upperOnly, _
+                                lowerLimit - shift, upperLimit - shift)
+    End If
+
+    GroupMinimumCpk = lowestCpk
+
+End Function
+
+Private Function CpkFromSums( _
+    ByVal countValue As Long, _
+    ByVal sumValue As Double, _
+    ByVal squaresValue As Double, _
+    ByVal upperOnly As Boolean, _
+    ByVal lowerLimit As Double, _
+    ByVal upperLimit As Double) As Double
+
+    Dim meanValue As Double
+    Dim variance As Double
+    Dim sigma As Double
+
+    CpkFromSums = 1E+30
+
+    If countValue < 2 Then Exit Function
+
+    meanValue = sumValue / countValue
+    variance = (squaresValue - countValue * meanValue * meanValue) / (countValue - 1)
+
+    If variance <= 1E-20 Then Exit Function
+
+    sigma = Sqr(variance)
+
+    If upperOnly Then
+        CpkFromSums = (upperLimit - meanValue) / (3# * sigma)
+    Else
+        CpkFromSums = MinimumValue(upperLimit - meanValue, meanValue - lowerLimit) / (3# * sigma)
+    End If
+
+End Function
+
+' How far a Cpk is outside the accepted band [required, required + bandWidth]
+' (0 = inside).
+Private Function CpkBandGap( _
+    ByVal observedCpk As Double, _
+    ByVal requiredCpk As Double, _
+    ByVal bandWidth As Double) As Double
+
+    If observedCpk < requiredCpk Then
+        CpkBandGap = requiredCpk - observedCpk
+    ElseIf observedCpk > requiredCpk + bandWidth Then
+        CpkBandGap = observedCpk - requiredCpk - bandWidth
+    Else
+        CpkBandGap = 0#
+    End If
+
+End Function
+
+' Widens the spread when the Cpk came out above the target, narrows it when
+' below (Cpk is roughly inversely proportional to the spread).
+Private Function NextSpreadScale( _
+    ByVal spreadScale As Double, _
+    ByVal observedCpk As Double, _
+    ByVal targetCpk As Double) As Double
+
+    Dim factor As Double
+
+    If observedCpk > 1E+29 Then
+        factor = 1.5
+    ElseIf observedCpk <= 0# Then
+        factor = 0.5
+    Else
+        factor = (observedCpk / targetCpk) ^ 0.8
+        If factor < 0.5 Then factor = 0.5
+        If factor > 2# Then factor = 2#
+    End If
+
+    NextSpreadScale = spreadScale * factor
 
 End Function
 
