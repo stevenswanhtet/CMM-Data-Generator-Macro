@@ -106,13 +106,15 @@ Private Const TP_OUTLIER_MAX As Double = 4#
 ' directions, tool-change timing) and the part-to-part noise is mixed from
 ' shared parts, so related holes move together:
 '   same face + same op ........................... TP_LINK_FACE
+'   same side of that face (hole chart) + same op .. TP_LINK_SIDE
 '   same tool(s) in that op (ToolTable) ........... TP_LINK_TOOL
 '   same hole (same ID or datum letter) + same op .. the rest, less TP_LINK_OWN
 ' A face or tool share that does not apply goes to the hole part. Features of
 ' one hole are sized on the tightest TP of that hole, so they sit at nearly the
 ' same position (concentric); the looser ones are accepted at any Cpk above
 ' the minimum. Shared sources scale with each hole's own TP tolerance.
-Private Const TP_LINK_FACE As Double = 0.3
+Private Const TP_LINK_FACE As Double = 0.15
+Private Const TP_LINK_SIDE As Double = 0.15
 Private Const TP_LINK_TOOL As Double = 0.35
 Private Const TP_LINK_OWN As Double = 0.05
 Private Const TP_HOLE_NOISE_SHARE As Double = 0.9  ' part-to-part noise shared by features of the same hole
@@ -359,6 +361,7 @@ Private gHoleNoiseCount As Long
 Private gRowNames() As String              ' cleaned feature names of the current product
 Private gTpHoleKey() As String             ' per DRF row: op + hole ID (or datum letter)
 Private gTpFaceKey() As String             ' per DRF row: op + face ("" if unknown)
+Private gTpSideKey() As String             ' per DRF row: op + side of the face, e.g. 1.13 ("" if unknown)
 Private gTpToolKeys() As String            ' per DRF row: tools of that op, comma separated
 Private gTpHoleTol() As Double             ' per DRF row: tightest TP tolerance of its hole
 Private gSkippedFeatureCount As Long
@@ -2981,10 +2984,12 @@ Private Function SourceNormal( _
     ByVal slot As Long, _
     ByVal holeIndex As Long, _
     ByVal faceIndex As Long, _
+    ByVal sideIndex As Long, _
     ByRef toolIndex() As Long, _
     ByVal toolCount As Long, _
     ByVal weightHole As Double, _
     ByVal weightFace As Double, _
+    ByVal weightSide As Double, _
     ByVal weightTool As Double) As Double
 
     Dim value As Double
@@ -2999,6 +3004,7 @@ Private Function SourceNormal( _
     value = Sqr(weightHole) * gLinkData(slot, holeIndex)
 
     If faceIndex > 0 Then value = value + Sqr(weightFace) * gLinkData(slot, faceIndex)
+    If sideIndex > 0 Then value = value + Sqr(weightSide) * gLinkData(slot, sideIndex)
 
     If toolCount > 0 Then
         For k = 1 To toolCount
@@ -3138,6 +3144,7 @@ Private Sub PrepareTpLinks( _
 
     ReDim gTpHoleKey(1 To numberOfRows)
     ReDim gTpFaceKey(1 To numberOfRows)
+    ReDim gTpSideKey(1 To numberOfRows)
     ReDim gTpToolKeys(1 To numberOfRows)
     ReDim gTpHoleTol(1 To numberOfRows)
     ReDim ownTolerance(1 To numberOfRows)
@@ -3153,6 +3160,7 @@ Private Sub PrepareTpLinks( _
             If Len(holeId) > 0 Then
                 gTpHoleKey(i) = opText & "|" & holeId
                 gTpFaceKey(i) = opText & "|" & FaceOfHole(holeId)
+                gTpSideKey(i) = opText & "|" & SideOfHole(holeId)
                 gTpToolKeys(i) = ToolsForHole(holeId, opText, isTransmission)
             Else
                 datumKey = DatumLetterKey(upperName)
@@ -3203,9 +3211,34 @@ Private Function FirstHoleId(ByVal upperName As String) As String
 
 End Function
 
-' Face of a hole: for now the number in front of the H or F (2H021 -> face 2).
-' To be replaced by the hole chart.
+' Face of a hole: the number in front of the H or F (2H021 -> face 2).
+' Checked against the hole charts: every TP hole sits on that face.
 Private Function FaceOfHole(ByVal holeId As String) As String
+
+    FaceOfHole = "FACE " & Left$(holeId, FaceDigits(holeId))
+
+End Function
+
+' Side of a face, as the hole charts name it: the face, a point, then the
+' hole number without its last two digits (1H1321 -> side 1.13,
+' 2H021 -> side 2.0). Checked against the hole charts for every TP hole.
+Private Function SideOfHole(ByVal holeId As String) As String
+
+    Dim faceLength As Long
+    Dim numberPart As String
+
+    faceLength = FaceDigits(holeId)
+    numberPart = Mid$(holeId, faceLength + 2)
+
+    If Len(numberPart) < 3 Then Exit Function
+
+    SideOfHole = "SIDE " & Left$(holeId, faceLength) & "." & _
+                 Left$(numberPart, Len(numberPart) - 2)
+
+End Function
+
+' Number of digits in front of the H or F of a hole ID.
+Private Function FaceDigits(ByVal holeId As String) As Long
 
     Dim position As Long
 
@@ -3216,7 +3249,7 @@ Private Function FaceOfHole(ByVal holeId As String) As String
         position = position + 1
     Loop
 
-    FaceOfHole = "FACE " & Left$(holeId, position - 1)
+    FaceDigits = position - 1
 
 End Function
 
@@ -3403,6 +3436,8 @@ Private Sub GenerateTpFromCauses( _
     Dim letter(1 To MAX_TP_AXES) As Long
     Dim holeIndex As Long
     Dim faceIndex As Long
+    Dim sideIndex As Long
+    Dim weightSide As Double
     Dim toolIndex() As Long
     Dim toolCount As Long
     Dim toolNames() As String
@@ -3479,6 +3514,7 @@ Private Sub GenerateTpFromCauses( _
 
     holeIndex = LinkIndex("H|" & gTpHoleKey(positionRow))
     If Len(gTpFaceKey(positionRow)) > 0 Then faceIndex = LinkIndex("F|" & gTpFaceKey(positionRow))
+    If Len(gTpSideKey(positionRow)) > 0 Then sideIndex = LinkIndex("S|" & gTpSideKey(positionRow))
 
     toolCount = 0
     If Len(gTpToolKeys(positionRow)) > 0 Then
@@ -3493,8 +3529,9 @@ Private Sub GenerateTpFromCauses( _
     End If
 
     If faceIndex > 0 Then weightFace = TP_LINK_FACE
+    If sideIndex > 0 Then weightSide = TP_LINK_SIDE
     If toolCount > 0 Then weightTool = TP_LINK_TOOL
-    weightHole = 1# - weightFace - weightTool - TP_LINK_OWN
+    weightHole = 1# - weightFace - weightSide - weightTool - TP_LINK_OWN
 
     noiseIndex = HoleNoiseIndex(gTpHoleKey(positionRow), numberOfParts)
 
@@ -3516,8 +3553,8 @@ Private Sub GenerateTpFromCauses( _
         For axisNumber = 1 To axisCount
             stationOffset(stationNumber, axisNumber) = TP_SHARE_FIXTURE * radiusBudget * sourceScale * _
                 SourceNormal(useLinks, (stationNumber - 1) * 3 + letter(axisNumber), _
-                             holeIndex, faceIndex, toolIndex, toolCount, _
-                             weightHole, weightFace, weightTool)
+                             holeIndex, faceIndex, sideIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightSide, weightTool)
         Next axisNumber
     Next stationNumber
 
@@ -3526,11 +3563,11 @@ Private Sub GenerateTpFromCauses( _
         For axisNumber = 1 To axisCount
             machineOffset(machineNumber, axisNumber) = TP_SHARE_MACHINE * radiusBudget * sourceScale * _
                 SourceNormal(useLinks, 36 + (machineNumber - 1) * 3 + letter(axisNumber), _
-                             holeIndex, faceIndex, toolIndex, toolCount, _
-                             weightHole, weightFace, weightTool)
+                             holeIndex, faceIndex, sideIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightSide, weightTool)
             direction(axisNumber) = SourceNormal(useLinks, 54 + (machineNumber - 1) * 3 + letter(axisNumber), _
-                             holeIndex, faceIndex, toolIndex, toolCount, _
-                             weightHole, weightFace, weightTool)
+                             holeIndex, faceIndex, sideIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightSide, weightTool)
         Next axisNumber
         NormaliseVector direction, axisCount
         For axisNumber = 1 To axisCount
@@ -3539,8 +3576,8 @@ Private Sub GenerateTpFromCauses( _
 
         For axisNumber = 1 To axisCount
             direction(axisNumber) = SourceNormal(useLinks, 72 + (machineNumber - 1) * 3 + letter(axisNumber), _
-                             holeIndex, faceIndex, toolIndex, toolCount, _
-                             weightHole, weightFace, weightTool)
+                             holeIndex, faceIndex, sideIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightSide, weightTool)
         Next axisNumber
         NormaliseVector direction, axisCount
         For axisNumber = 1 To axisCount
