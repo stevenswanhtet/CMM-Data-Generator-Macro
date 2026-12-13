@@ -294,6 +294,12 @@ Private Const ROLE_AXIS_ONLY As Long = 5   ' first row of a hole position measur
 ' positions with the TP model, unless their name contains one of these words
 ' (planes, depths and distances stay normal features). Cast rows stay cast.
 Private Const AXIS_ONLY_SKIP_WORDS As String = "PLN,PLANE,DEPTH,DISTANCE,SHDR,LEDGE,TEMP_"
+' Planes, distances and face positions (one row each) are generated the same
+' way, along the face: names with one of PLANE_NAME_WORDS and none of
+' DEPTH_NAME_WORDS, not a form row (nominal 0, lower limit 0), not a diameter,
+' not cast. Their links: face / side from the F ID and the op.
+Private Const PLANE_NAME_WORDS As String = "PLN,PLANE,DISTANCE,POSITION,POSITON,LOCATION,_TO_C, TO C"
+Private Const DEPTH_NAME_WORDS As String = "DEPTH,SHDR,LEDGE,CHAMFER,TEMP_"
 
 ' ---------- Data structures ----------
 Private Type PartRecord
@@ -370,6 +376,9 @@ Private gTpSideKey() As String             ' per DRF row: op + side of the face,
 Private gTpToolKeys() As String            ' per DRF row: tools of that op, comma separated
 Private gTpHoleTol() As Double             ' per DRF row: tightest TP tolerance of its hole
 Private gIsTransmission As Boolean         ' product being generated
+Private gDiaKeys() As String               ' finishing tools of the diameters generated so far
+Private gDiaFraction() As Double           ' (1 To parts, 1 To tool count): value as a fraction of the band
+Private gDiaCount As Long
 Private gSkippedFeatureCount As Long
 Private gInvalidPositionCount As Long
 Private gLonelyPositionCount As Long
@@ -991,6 +1000,9 @@ Private Sub GenerateProductData( _
     ReDim gGroupNoiseSigma(1 To 1)
     ReDim gGroupSystematicScale(1 To 1)
     ReDim gRowNames(1 To numberOfRows)
+    gDiaCount = 0
+    ReDim gDiaKeys(1 To 1)
+    ReDim gDiaFraction(1 To numberOfParts, 1 To 1)
 
     For i = 1 To numberOfRows
         featureNames(i) = CleanName(rawNames(i))
@@ -1193,6 +1205,21 @@ Private Sub GenerateProductData( _
 
                 roles(i) = ROLE_AXIS_ONLY
 
+            End If
+
+        End If
+
+    Next i
+
+    'Planes, distances and face positions: one row each, same model.
+    For i = 1 To numberOfRows
+
+        If roles(i) = ROLE_NONE And Len(featureNames(i)) > 0 Then
+
+            If IsPlaneRow(featureNames(i), lastWords(i), nominals(i), uppers(i), lowers(i)) Then
+                groupAxisCount(i) = 1
+                groupAxes(i, 1) = i
+                roles(i) = ROLE_AXIS_ONLY
             End If
 
         End If
@@ -1456,7 +1483,12 @@ Private Sub GenerateProductData( _
         ElseIf roles(i) = ROLE_AXIS_ONLY Then
 
             For k = 1 To groupAxisCount(i)
-                gRowType(groupAxes(i, k)) = "Position axis"
+                If IsAxisWord(lastWords(groupAxes(i, k))) And _
+                   Not NameHasPiece(UCase$(featureNames(i)), AXIS_ONLY_SKIP_WORDS) Then
+                    gRowType(groupAxes(i, k)) = "Position axis"
+                Else
+                    gRowType(groupAxes(i, k)) = "Plane / distance"
+                End If
             Next k
 
         ElseIf roles(i) = ROLE_CONC_VALID Then
@@ -2737,6 +2769,9 @@ Private Function GenerateStandardFeature( _
     Dim bestGap As Double
 
     Dim featureCp As Double
+    Dim diameterTool As String
+    Dim toolSlot As Long
+    Dim ownNoise As Double
     Dim offsetRoom As Double
     Dim offsetFraction As Double
     Dim offsetScore As Double
@@ -2829,6 +2864,31 @@ Private Function GenerateStandardFeature( _
     groupCount = BuildGroupIds(groupKind, groupIds, numberOfParts)
     spreadScale = 1#
 
+    'Diameters finished by the same tool follow the first one of that tool:
+    'same place in the band on every part, within about 1 um.
+    If isDiameter And Not gCastMode Then
+        diameterTool = DiameterToolKey(featureName, operationIndex)
+        If Len(diameterTool) > 0 Then
+            toolSlot = DiameterToolIndex(diameterTool)
+            If toolSlot > 0 Then
+                For partNumber = 1 To numberOfParts
+                    ownNoise = TP_TOOL_OWN_NOISE * RandomStandardNormal()
+                    If ownNoise > 2# * TP_TOOL_OWN_NOISE Then ownNoise = 2# * TP_TOOL_OWN_NOISE
+                    If ownNoise < -2# * TP_TOOL_OWN_NOISE Then ownNoise = -2# * TP_TOOL_OWN_NOISE
+                    series(partNumber) = RoundWithinLimits( _
+                        lowerSpec + gDiaFraction(partNumber, toolSlot) * (upperSpec - lowerSpec) + ownNoise, _
+                        lowerSpec, upperSpec)
+                    results(rowIndex, partNumber) = series(partNumber)
+                Next partNumber
+                observedCpk = GroupMinimumCpk(series, groupIds, numberOfParts, groupCount, _
+                                              False, lowerSpec, upperSpec)
+                If observedCpk < requiredCpk Then gBelowMinCpk = gBelowMinCpk + 1
+                GenerateStandardFeature = True
+                Exit Function
+            End If
+        End If
+    End If
+
     For attempt = 1 To MAX_ROW_TRIES
 
         FillSeries series, numberOfParts, lowerSpec, upperSpec, _
@@ -2865,6 +2925,19 @@ Private Function GenerateStandardFeature( _
     For partNumber = 1 To numberOfParts
         results(rowIndex, partNumber) = bestSeries(partNumber)
     Next partNumber
+
+    'First diameter of its finishing tool: keep its place in the band.
+    If Len(diameterTool) > 0 Then
+        gDiaCount = gDiaCount + 1
+        If gDiaCount > UBound(gDiaKeys) Then
+            ReDim Preserve gDiaKeys(1 To gDiaCount * 2)
+            ReDim Preserve gDiaFraction(1 To numberOfParts, 1 To gDiaCount * 2)
+        End If
+        gDiaKeys(gDiaCount) = diameterTool
+        For partNumber = 1 To numberOfParts
+            gDiaFraction(partNumber, gDiaCount) = (bestSeries(partNumber) - lowerSpec) / (upperSpec - lowerSpec)
+        Next partNumber
+    End If
 
     GenerateStandardFeature = True
 
@@ -3256,6 +3329,68 @@ Private Sub PrepareTpLinks( _
     Next i
 
 End Sub
+
+' Finishing tool of a diameter ("op|tool"), or "" if its hole is not in ToolTable.
+Private Function DiameterToolKey(ByVal featureName As String, ByVal operationIndex As Long) As String
+
+    Dim holeId As String
+    Dim opText As String
+    Dim tools As String
+
+    holeId = FirstHoleId(UCase$(featureName))
+    If Len(holeId) = 0 Then Exit Function
+
+    opText = OperationText(operationIndex, gIsTransmission)
+    tools = ToolsForHole(holeId, opText, gIsTransmission)
+    If Len(tools) = 0 Then Exit Function
+
+    DiameterToolKey = opText & "|" & LastListItem(tools)
+
+End Function
+
+' Index of a finishing tool already used by a diameter (0 if none yet).
+Private Function DiameterToolIndex(ByVal toolKey As String) As Long
+
+    Dim index As Long
+
+    For index = 1 To gDiaCount
+        If gDiaKeys(index) = toolKey Then
+            DiameterToolIndex = index
+            Exit Function
+        End If
+    Next index
+
+End Function
+
+' True for a plane, distance or face position row (see PLANE_NAME_WORDS).
+Private Function IsPlaneRow( _
+    ByVal featureName As String, _
+    ByVal lastWordText As String, _
+    ByVal nominalValue As Variant, _
+    ByVal upperTolerance As Variant, _
+    ByVal lowerTolerance As Variant) As Boolean
+
+    Dim upperName As String
+    Dim nominal As Double
+    Dim lowerSpec As Double
+    Dim upperSpec As Double
+
+    upperName = UCase$(featureName)
+
+    If Not NameHasPiece(upperName, PLANE_NAME_WORDS) Then Exit Function
+    If NameHasPiece(upperName, DEPTH_NAME_WORDS) Then Exit Function
+    If IsDiameterWord(lastWordText) Then Exit Function
+    If IsCastFeature(featureName) Then Exit Function
+    If IsZeroWidthTolerance(nominalValue, upperTolerance, lowerTolerance) Then Exit Function
+    If Not TryGetFeatureLimits(nominalValue, upperTolerance, lowerTolerance, _
+                               nominal, lowerSpec, upperSpec) Then Exit Function
+
+    'Form rows (flatness, parallelism, ...): nominal 0 and lower limit 0.
+    If NumbersAreEqual(nominal, 0#) And NumbersAreEqual(lowerSpec, 0#) Then Exit Function
+
+    IsPlaneRow = True
+
+End Function
 
 ' Last item of a comma-separated list.
 Private Function LastListItem(ByVal listText As String) As String
