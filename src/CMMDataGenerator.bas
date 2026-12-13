@@ -2964,70 +2964,14 @@ Private Function GeneratePositionGroup( _
 
     If isConcentricity Then
 
-        'Axes get 35% of the concentricity upper limit (never more than
-        'their own tolerance, when they have one).
-        axisLimit = positionTolerance * CONC_AXIS_FACTOR
-
-        If smallestAxisHalf > 0 And smallestAxisHalf < axisLimit Then
-            axisLimit = smallestAxisHalf
-        End If
-
-        If axisLimit <= 0 Then Exit Function
-
-        'Fixed minimum Cpk, and more level difference between the fixtures.
+        'Concentricity axes are built like a TP hole (sources, tool / face /
+        'side links); the axes also stay inside their own tolerance.
         requiredCpk = CONC_MIN_CPK
-        gFixtureSplit = CONC_FIXTURE_SPLIT
 
-        ReDim deviation(1 To numberOfParts)
-        bestGap = 1E+30
-
-        For attempt = 1 To MAX_ROW_TRIES
-
-            featureCpk = requiredCpk + CPK_SPREAD * Rnd()
-
-            For axisNumber = 1 To axisCount
-
-                'One stable mean deviation for this axis.
-                meanDeviation = (Rnd() - 0.5) * (2# * axisLimit) * featureShift
-
-                standardDeviation = MinimumValue( _
-                    meanDeviation + axisLimit, _
-                    axisLimit - meanDeviation) / (3# * featureCpk)
-
-                If standardDeviation <= 0 Then
-                    standardDeviation = (2# * axisLimit) / (6# * featureCpk)
-                End If
-
-                FillSeries deviation, numberOfParts, -axisLimit, axisLimit, _
-                           meanDeviation, standardDeviation, False, True
-
-                For partNumber = 1 To numberOfParts
-                    coordinates(axisNumber, partNumber) = Round( _
-                        axisNominal(axisNumber) + deviation(partNumber), OUTPUT_DECIMALS)
-                Next partNumber
-
-            Next axisNumber
-
-            CalculatePositions coordinates, axisNominal, positions, axisCount, _
-                               numberOfParts, positionTolerance
-
-            observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
-                                          True, 0#, positionTolerance)
-
-            cpkGap = CpkBandGap(observedCpk, requiredCpk, 1E+30)
-
-            If cpkGap < bestGap Then
-                bestGap = cpkGap
-                bestCpk = observedCpk
-                CopyGroup coordinates, positions, bestCoordinates, bestPositions, _
-                          axisCount, numberOfParts
-            End If
-
-            If cpkGap = 0# Then Exit For
-
-        Next attempt
-
-        gFixtureSplit = 0#
+        GenerateTpFromCauses axisNominal, axisCount, positionTolerance, requiredCpk, _
+                             groupIds, groupCount, numberOfParts, _
+                             bestCoordinates, bestPositions, bestCpk, _
+                             positionRow, axisRows, smallestAxisHalf
 
     Else
 
@@ -3039,7 +2983,7 @@ Private Function GeneratePositionGroup( _
         GenerateTpFromCauses axisNominal, axisCount, positionTolerance, requiredCpk, _
                              groupIds, groupCount, numberOfParts, _
                              bestCoordinates, bestPositions, bestCpk, _
-                             positionRow, axisRows
+                             positionRow, axisRows, 1E+30
 
     End If
 
@@ -3262,7 +3206,7 @@ Private Sub PrepareTpLinks( _
 
     For i = 1 To numberOfRows
 
-        If roles(i) = ROLE_TP_VALID Then
+        If roles(i) = ROLE_TP_VALID Or roles(i) = ROLE_CONC_VALID Then
 
             upperName = UCase$(featureNames(i))
             opText = OperationText(opRow(i), isTransmission)
@@ -3282,6 +3226,8 @@ Private Sub PrepareTpLinks( _
                 datumKey = DatumLetterKey(upperName)
                 If Len(datumKey) > 0 Then
                     gTpHoleKey(i) = opText & "|" & datumKey
+                ElseIf roles(i) = ROLE_CONC_VALID And Len(SecondLastWord(featureNames(i))) > 0 Then
+                    gTpHoleKey(i) = opText & "|GEOMETRY " & UCase$(SecondLastWord(featureNames(i)))
                 Else
                     gTpHoleKey(i) = opText & "|ROW " & i
                 End If
@@ -3833,9 +3779,11 @@ Private Sub GenerateTpFromCauses( _
     ByRef bestPositions() As Double, _
     ByRef bestCpk As Double, _
     ByVal positionRow As Long, _
-    ByRef axisRows() As Long)
+    ByRef axisRows() As Long, _
+    ByVal axisHalfLimit As Double)
 
     Dim radiusBudget As Double
+    Dim radialCap As Double
     Dim linkTolerance As Double
     Dim bandWidth As Double
     Dim letter(1 To MAX_TP_AXES) As Long
@@ -4075,9 +4023,15 @@ Private Sub GenerateTpFromCauses( _
 
             radialValue = POSITION_MULTIPLIER * Sqr(squaredSum)
 
+            'Never above the TP (and, for concentricity, the axis tolerance).
+            radialCap = linkTolerance * 0.999
+            If axisHalfLimit > 0 And POSITION_MULTIPLIER * axisHalfLimit * 0.999 < radialCap Then
+                radialCap = POSITION_MULTIPLIER * axisHalfLimit * 0.999
+            End If
+
             For axisNumber = 1 To axisCount
-                If radialValue > linkTolerance * 0.999 Then
-                    direction(axisNumber) = direction(axisNumber) * linkTolerance * 0.999 / radialValue
+                If radialValue > radialCap Then
+                    direction(axisNumber) = direction(axisNumber) * radialCap / radialValue
                 End If
                 coordinates(axisNumber, partNumber) = Round( _
                     axisNominal(axisNumber) + direction(axisNumber), OUTPUT_DECIMALS)
