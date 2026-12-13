@@ -114,7 +114,7 @@ Private Const TP_OUTLIER_MAX As Double = 4#
 '   at any Cpk above the minimum.
 Private Const TP_LINK_FACE As Double = 0.3         ' share of a group's sources common to its face (same op)
 Private Const TP_LINK_SIDE As Double = 0.3         ' share common to its side of the face (same op)
-Private Const TP_TOOL_OWN_NOISE As Double = 0.0004 ' mm, own noise of each hole in a tool group (capped at 2x)
+Private Const TP_TOOL_OWN_NOISE As Double = 0.0003 ' mm, own noise of each hole in a tool group (capped at 2x)
 Private Const TP_SOURCE_SCALE As Double = 0.85     ' typical source size = share x budget x this
 Private Const LINK_MAX_MACHINES As Long = 6        ' machines covered by the shared source table
 Private Const LINK_SLOTS As Long = 102             ' numbers stored per shared key (see LinkIndex)
