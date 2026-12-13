@@ -289,6 +289,11 @@ Private Const ROLE_AXIS As Long = 1        ' zero-tolerance axis row of a TP gro
 Private Const ROLE_TP_VALID As Long = 2    ' DRF row that has axis rows above it
 Private Const ROLE_CONC_VALID As Long = 3  ' concentricity row that has axis rows next to it
 Private Const ROLE_TEMP As Long = 4        ' TEMP_START / TEMP_END row (generated as a temperature)
+Private Const ROLE_AXIS_ONLY As Long = 5   ' first row of a hole position measured as axes only (no DRF)
+' Axis rows (X/Y/Z with a tolerance, no DRF or CONC row) are generated as hole
+' positions with the TP model, unless their name contains one of these words
+' (planes, depths and distances stay normal features). Cast rows stay cast.
+Private Const AXIS_ONLY_SKIP_WORDS As String = "PLN,PLANE,DEPTH,DISTANCE,SHDR,LEDGE,TEMP_"
 
 ' ---------- Data structures ----------
 Private Type PartRecord
@@ -364,6 +369,7 @@ Private gTpFaceKey() As String             ' per DRF row: op + face ("" if unkno
 Private gTpSideKey() As String             ' per DRF row: op + side of the face, e.g. 1.13 ("" if unknown)
 Private gTpToolKeys() As String            ' per DRF row: tools of that op, comma separated
 Private gTpHoleTol() As Double             ' per DRF row: tightest TP tolerance of its hole
+Private gIsTransmission As Boolean         ' product being generated
 Private gSkippedFeatureCount As Long
 Private gInvalidPositionCount As Long
 Private gLonelyPositionCount As Long
@@ -906,6 +912,8 @@ Private Sub GenerateProductData( _
     Dim featureNames() As String
     Dim lastWords() As String
     Dim opRow() As Long
+    Dim axisStem As String
+    Dim axisUsedWords As String
     Dim roles() As Long
     Dim groupAxes() As Long
     Dim groupAxisCount() As Long
@@ -967,6 +975,8 @@ Private Sub GenerateProductData( _
     ReDim gRowOpIndex(1 To numberOfRows)
     ReDim opRow(1 To numberOfRows)
     ReDim results(1 To numberOfRows, 1 To numberOfParts)
+
+    gIsTransmission = isTransmission
 
     'Shared offset scores and TP links start afresh for each product.
     gShareCount = 0
@@ -1150,6 +1160,45 @@ Private Sub GenerateProductData( _
 
     Next i
 
+    'Hole positions measured as axes only (no DRF / CONC row): rows with the
+    'same name apart from the axis word form one group.
+    For i = 1 To numberOfRows
+
+        If roles(i) = ROLE_NONE And Len(featureNames(i)) > 0 Then
+
+            If IsAxisWord(lastWords(i)) _
+               And Not IsZeroWidthTolerance(nominals(i), uppers(i), lowers(i)) _
+               And Not IsCastFeature(featureNames(i)) _
+               And Not NameHasPiece(UCase$(featureNames(i)), AXIS_ONLY_SKIP_WORDS) Then
+
+                axisStem = Left$(featureNames(i), Len(featureNames(i)) - Len(lastWords(i)))
+                axisUsedWords = "," & UCase$(lastWords(i)) & ","
+                groupAxisCount(i) = 1
+                groupAxes(i, 1) = i
+
+                For j = i + 1 To numberOfRows
+                    If j > i + MAX_GROUP_ROWS Then Exit For
+                    If groupAxisCount(i) >= MAX_TP_AXES Then Exit For
+                    If roles(j) = ROLE_NONE And IsAxisWord(lastWords(j)) Then
+                        If Left$(featureNames(j), Len(featureNames(j)) - Len(lastWords(j))) = axisStem _
+                           And InStr(1, axisUsedWords, "," & UCase$(lastWords(j)) & ",") = 0 _
+                           And Not IsZeroWidthTolerance(nominals(j), uppers(j), lowers(j)) Then
+                            groupAxisCount(i) = groupAxisCount(i) + 1
+                            groupAxes(i, groupAxisCount(i)) = j
+                            axisUsedWords = axisUsedWords & UCase$(lastWords(j)) & ","
+                            roles(j) = ROLE_AXIS
+                        End If
+                    End If
+                Next j
+
+                roles(i) = ROLE_AXIS_ONLY
+
+            End If
+
+        End If
+
+    Next i
+
     'Temperature rows are generated separately.
     GenerateTemperatureRows parts, featureNames, lastWords, roles, _
                             nominals, uppers, lowers, results, numberOfParts
@@ -1324,9 +1373,35 @@ Private Sub GenerateProductData( _
 
                     End If
 
+                Case ROLE_AXIS_ONLY
+
+                    UseOperation opRow(i)
+
+                    ReDim axisRows(1 To groupAxisCount(i))
+
+                    For k = 1 To groupAxisCount(i)
+                        axisRows(k) = groupAxes(i, k)
+                    Next k
+
+                    If GenerateAxisOnlyGroup( _
+                            axisRows, groupAxisCount(i), nominals, uppers, lowers, _
+                            results, numberOfParts, minimumCpk, opRow(i)) Then
+
+                        gGeneratedFeatureCount = gGeneratedFeatureCount + groupAxisCount(i)
+
+                    Else
+
+                        gSkippedFeatureCount = gSkippedFeatureCount + groupAxisCount(i)
+
+                        For k = 1 To groupAxisCount(i)
+                            MarkRowAsError results, axisRows(k), numberOfParts
+                        Next k
+
+                    End If
+
                 Case Else
 
-                    'ROLE_AXIS rows are written together with their DRF / CONC row.
+                    'ROLE_AXIS rows are written together with their DRF / CONC / position row.
 
             End Select
 
@@ -1376,6 +1451,12 @@ Private Sub GenerateProductData( _
 
             For k = 1 To groupAxisCount(i)
                 gRowType(groupAxes(i, k)) = "TP axis"
+            Next k
+
+        ElseIf roles(i) = ROLE_AXIS_ONLY Then
+
+            For k = 1 To groupAxisCount(i)
+                gRowType(groupAxes(i, k)) = "Position axis"
             Next k
 
         ElseIf roles(i) = ROLE_CONC_VALID Then
@@ -3417,6 +3498,285 @@ Private Function ToolTable(ByVal isTransmission As Boolean) As String
     End If
 
     ToolTable = t
+
+End Function
+
+' Hole position measured as axes only (no DRF): built like a TP hole from
+' fixture, machine, tool wear, heat and part-to-part noise, each a share of
+' the axis's half tolerance, with the same tool / face / side links. The
+' minimum Cpk applies to every axis, per machine + fixture.
+Private Function GenerateAxisOnlyGroup( _
+    ByRef axisRows() As Long, _
+    ByVal axisCount As Long, _
+    ByRef nominals As Variant, _
+    ByRef uppers As Variant, _
+    ByRef lowers As Variant, _
+    ByRef results() As Variant, _
+    ByVal numberOfParts As Long, _
+    ByVal minimumCpk As Double, _
+    ByVal operationIndex As Long) As Boolean
+
+    Dim nominal(1 To MAX_TP_AXES) As Double
+    Dim lowerSpec(1 To MAX_TP_AXES) As Double
+    Dim upperSpec(1 To MAX_TP_AXES) As Double
+    Dim centre(1 To MAX_TP_AXES) As Double
+    Dim halfBand(1 To MAX_TP_AXES) As Double
+    Dim letter(1 To MAX_TP_AXES) As Long
+    Dim direction(1 To MAX_TP_AXES) As Double
+    Dim noiseSigma(1 To MAX_TP_AXES) As Double
+    Dim smallestBand As Double
+    Dim requiredCpk As Double
+    Dim featureCpk As Double
+    Dim groupIds() As Long
+    Dim groupCount As Long
+    Dim useLinks As Boolean
+    Dim upperName As String
+    Dim opText As String
+    Dim holeId As String
+    Dim holeKey As String
+    Dim tools As String
+    Dim faceIndex As Long
+    Dim sideIndex As Long
+    Dim linkIndexValue As Long
+    Dim stationOffset() As Double
+    Dim machineOffset() As Double
+    Dim wearDirection() As Double
+    Dim thermalDirection() As Double
+    Dim wearLevel() As Double
+    Dim systematic() As Double
+    Dim stationSum() As Double
+    Dim stationCountParts() As Long
+    Dim series() As Double
+    Dim values() As Double
+    Dim bestValues() As Double
+    Dim sourceScale As Double
+    Dim thermalNow As Double
+    Dim highestFraction As Double
+    Dim fraction As Double
+    Dim noiseScale As Double
+    Dim systematicScale As Double
+    Dim kickSize As Double
+    Dim isOutlier As Boolean
+    Dim observedCpk As Double
+    Dim axisCpk As Double
+    Dim bestCpk As Double
+    Dim cpkGap As Double
+    Dim bestGap As Double
+    Dim toolLife As Long
+    Dim toolAge As Long
+    Dim axisNumber As Long
+    Dim partNumber As Long
+    Dim stationNumber As Long
+    Dim machineNumber As Long
+    Dim dayNumber As Long
+    Dim attempt As Long
+
+    GenerateAxisOnlyGroup = False
+    smallestBand = 1E+30
+
+    For axisNumber = 1 To axisCount
+        If Not TryGetFeatureLimits(nominals(axisRows(axisNumber)), uppers(axisRows(axisNumber)), _
+                                   lowers(axisRows(axisNumber)), nominal(axisNumber), _
+                                   lowerSpec(axisNumber), upperSpec(axisNumber)) Then Exit Function
+        centre(axisNumber) = (lowerSpec(axisNumber) + upperSpec(axisNumber)) / 2#
+        halfBand(axisNumber) = (upperSpec(axisNumber) - lowerSpec(axisNumber)) / 2#
+        If halfBand(axisNumber) <= 0 Then Exit Function
+        If 2# * halfBand(axisNumber) < smallestBand Then smallestBand = 2# * halfBand(axisNumber)
+        letter(axisNumber) = InStr(1, "XYZ", LastWord(gRowNames(axisRows(axisNumber))), vbTextCompare)
+        If letter(axisNumber) = 0 Then letter(axisNumber) = axisNumber
+    Next axisNumber
+
+    requiredCpk = RequiredCpkForBand(smallestBand, minimumCpk)
+    If requiredCpk < minimumCpk Then gLoweredCpk = gLoweredCpk + 1
+    featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
+
+    groupCount = BuildGroupIds(GROUP_STATION, groupIds, numberOfParts)
+    useLinks = (gMachineCount <= LINK_MAX_MACHINES)
+    sourceScale = TP_SOURCE_SCALE / Sqr(2#)
+
+    '--- Links: finishing tool, face and side, as for TP holes ----------
+    upperName = UCase$(gRowNames(axisRows(1)))
+    opText = OperationText(operationIndex, gIsTransmission)
+    holeId = FirstHoleId(upperName)
+
+    If Len(holeId) > 0 Then
+        faceIndex = LinkIndex("F|" & opText & "|" & FaceOfHole(holeId))
+        If Len(SideOfHole(holeId)) > 0 Then sideIndex = LinkIndex("S|" & opText & "|" & SideOfHole(holeId))
+        tools = ToolsForHole(holeId, opText, gIsTransmission)
+        If Len(tools) > 0 Then
+            holeKey = opText & "|TOOL " & LastListItem(tools)
+        Else
+            holeKey = opText & "|" & holeId
+        End If
+    ElseIf Len(DatumLetterKey(upperName)) > 0 Then
+        holeKey = opText & "|" & DatumLetterKey(upperName)
+    Else
+        holeKey = opText & "|GEOMETRY " & SecondLastWord(upperName)
+    End If
+
+    linkIndexValue = GroupLinkIndex("G|" & holeKey, faceIndex, sideIndex)
+
+    '--- Fixed sources (fractions of each axis's half tolerance) ---------
+    ReDim stationOffset(1 To gStationCount, 1 To axisCount)
+    ReDim machineOffset(1 To gMachineCount, 1 To axisCount)
+    ReDim wearDirection(1 To gMachineCount, 1 To axisCount)
+    ReDim thermalDirection(1 To gMachineCount, 1 To axisCount)
+    ReDim wearLevel(1 To gMachineCount, 0 To gTotalDays - 1)
+
+    For stationNumber = 1 To gStationCount
+        For axisNumber = 1 To axisCount
+            stationOffset(stationNumber, axisNumber) = TP_SHARE_FIXTURE * sourceScale * _
+                SourceNormal(useLinks, (stationNumber - 1) * 3 + letter(axisNumber), linkIndexValue)
+        Next axisNumber
+    Next stationNumber
+
+    For machineNumber = 1 To gMachineCount
+
+        For axisNumber = 1 To axisCount
+            machineOffset(machineNumber, axisNumber) = TP_SHARE_MACHINE * sourceScale * _
+                SourceNormal(useLinks, 36 + (machineNumber - 1) * 3 + letter(axisNumber), linkIndexValue)
+            direction(axisNumber) = SourceNormal(useLinks, 54 + (machineNumber - 1) * 3 + letter(axisNumber), linkIndexValue)
+        Next axisNumber
+        NormaliseVector direction, axisCount
+        For axisNumber = 1 To axisCount
+            wearDirection(machineNumber, axisNumber) = direction(axisNumber)
+        Next axisNumber
+
+        For axisNumber = 1 To axisCount
+            direction(axisNumber) = SourceNormal(useLinks, 72 + (machineNumber - 1) * 3 + letter(axisNumber), linkIndexValue)
+        Next axisNumber
+        NormaliseVector direction, axisCount
+        For axisNumber = 1 To axisCount
+            thermalDirection(machineNumber, axisNumber) = direction(axisNumber)
+        Next axisNumber
+
+        If useLinks Then
+            toolLife = TP_TOOL_LIFE_MIN + Int(gLinkData(90 + machineNumber, linkIndexValue) * _
+                                              (TP_TOOL_LIFE_MAX - TP_TOOL_LIFE_MIN + 1))
+            toolAge = Int(gLinkData(96 + machineNumber, linkIndexValue) * toolLife)
+        Else
+            toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
+            toolAge = RandBetween(0, toolLife - 1)
+        End If
+
+        For dayNumber = 0 To gTotalDays - 1
+            If toolAge >= toolLife Then toolAge = 0
+            wearLevel(machineNumber, dayNumber) = TP_SHARE_DRIFT * TP_WEAR_PART * toolAge / toolLife
+            toolAge = toolAge + 1
+        Next dayNumber
+
+    Next machineNumber
+
+    ReDim systematic(1 To axisCount, 1 To numberOfParts)
+    ReDim stationSum(1 To gStationCount, 1 To axisCount)
+    ReDim stationCountParts(1 To gStationCount)
+
+    For partNumber = 1 To numberOfParts
+        machineNumber = gMachine(partNumber)
+        stationNumber = gStation(partNumber)
+        thermalNow = TP_SHARE_DRIFT * (1# - TP_WEAR_PART) * _
+            Cos(2# * PI_VALUE * (gHourOfDay(partNumber) - TEMP_PEAK_HOUR) / 24#)
+        For axisNumber = 1 To axisCount
+            'Fraction of the half tolerance, converted to mm below.
+            systematic(axisNumber, partNumber) = halfBand(axisNumber) * ( _
+                stationOffset(stationNumber, axisNumber) + _
+                machineOffset(machineNumber, axisNumber) + _
+                wearLevel(machineNumber, gDayIndex(partNumber)) * wearDirection(machineNumber, axisNumber) + _
+                thermalNow * thermalDirection(machineNumber, axisNumber))
+            stationSum(stationNumber, axisNumber) = stationSum(stationNumber, axisNumber) + _
+                systematic(axisNumber, partNumber)
+        Next axisNumber
+        stationCountParts(stationNumber) = stationCountParts(stationNumber) + 1
+    Next partNumber
+
+    'Largest machine + fixture average, as a fraction of the half tolerance.
+    For stationNumber = 1 To gStationCount
+        If stationCountParts(stationNumber) > 0 Then
+            For axisNumber = 1 To axisCount
+                fraction = Abs(stationSum(stationNumber, axisNumber) / stationCountParts(stationNumber)) / _
+                           halfBand(axisNumber)
+                If fraction > highestFraction Then highestFraction = fraction
+            Next axisNumber
+        End If
+    Next stationNumber
+
+    '--- Noise sized so the worst machine + fixture meets the Cpk ---------
+    ReDim series(1 To numberOfParts)
+    ReDim values(1 To axisCount, 1 To numberOfParts)
+    ReDim bestValues(1 To axisCount, 1 To numberOfParts)
+    noiseScale = 1#
+    systematicScale = 1#
+    bestGap = 1E+30
+
+    For attempt = 1 To MAX_ROW_TRIES
+
+        For axisNumber = 1 To axisCount
+            noiseSigma(axisNumber) = MaximumValue( _
+                noiseScale * halfBand(axisNumber) * MaximumValue(1# - highestFraction, 0.1) / (3# * featureCpk), _
+                TP_MIN_NOISE * halfBand(axisNumber))
+        Next axisNumber
+
+        For partNumber = 1 To numberOfParts
+
+            isOutlier = (Rnd() < TP_OUTLIER_PROBABILITY)
+            If isOutlier Then kickSize = TP_OUTLIER_MIN + (TP_OUTLIER_MAX - TP_OUTLIER_MIN) * Rnd()
+
+            For axisNumber = 1 To axisCount
+                values(axisNumber, partNumber) = centre(axisNumber) + _
+                    systematicScale * systematic(axisNumber, partNumber) + _
+                    noiseSigma(axisNumber) * RandomStandardNormal()
+                If isOutlier Then
+                    values(axisNumber, partNumber) = values(axisNumber, partNumber) + _
+                        kickSize * noiseSigma(axisNumber) * RandomStandardNormal() / Sqr(2#)
+                End If
+                values(axisNumber, partNumber) = RoundWithinLimits( _
+                    values(axisNumber, partNumber), lowerSpec(axisNumber), upperSpec(axisNumber))
+            Next axisNumber
+
+        Next partNumber
+
+        'Worst axis of the worst machine + fixture.
+        observedCpk = 1E+30
+        For axisNumber = 1 To axisCount
+            For partNumber = 1 To numberOfParts
+                series(partNumber) = values(axisNumber, partNumber)
+            Next partNumber
+            axisCpk = GroupMinimumCpk(series, groupIds, numberOfParts, groupCount, False, _
+                                      lowerSpec(axisNumber), upperSpec(axisNumber))
+            If axisCpk < observedCpk Then observedCpk = axisCpk
+        Next axisNumber
+
+        cpkGap = CpkBandGap(observedCpk, requiredCpk, TP_CPK_BAND)
+
+        If cpkGap < bestGap Then
+            bestGap = cpkGap
+            bestCpk = observedCpk
+            For axisNumber = 1 To axisCount
+                For partNumber = 1 To numberOfParts
+                    bestValues(axisNumber, partNumber) = values(axisNumber, partNumber)
+                Next partNumber
+            Next axisNumber
+        End If
+
+        If cpkGap = 0# Then Exit For
+
+        If observedCpk < requiredCpk And noiseSigma(1) <= TP_MIN_NOISE * halfBand(1) * 1.0001 Then
+            systematicScale = systematicScale * 0.9
+        Else
+            noiseScale = NextSpreadScale(noiseScale, observedCpk, featureCpk)
+        End If
+
+    Next attempt
+
+    If bestCpk < requiredCpk Then gBelowMinCpk = gBelowMinCpk + 1
+
+    For axisNumber = 1 To axisCount
+        For partNumber = 1 To numberOfParts
+            results(axisRows(axisNumber), partNumber) = bestValues(axisNumber, partNumber)
+        Next partNumber
+    Next axisNumber
+
+    GenerateAxisOnlyGroup = True
 
 End Function
 
