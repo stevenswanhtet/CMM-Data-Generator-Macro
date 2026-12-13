@@ -35,3 +35,5 @@ Shared tool/datum wear, within-day warm-up, measurement noise, rare events, skew
 
 ## Known limitations
 Untested in Excel; IDs only cover those in the supplied lists; linked-pair detection relies on exact name pieces; M-row temperature semantics assumed.
+
+- Linked holes (Swan 2026-12-13, `PrepareTpLinks`, `SourceNormal`, `LinkIndex`, `HoleNoiseIndex`, `ToolTable`): each TP source and the part-to-part noise is mixed from shared random numbers keyed by face+op (TP_LINK_FACE), tools in that op (TP_LINK_TOOL, from `ToolTable`, generated from the CNC tool lists) and hole+op (the rest; hole = first ID in the name, or DATUM letter). Features of one hole use the tightest TP of that hole as their budget; looser ones accept any Cpk above the minimum. Tool-change days follow the first tool. Face is the number before H/F (`FaceOfHole`) until the hole chart is supplied.

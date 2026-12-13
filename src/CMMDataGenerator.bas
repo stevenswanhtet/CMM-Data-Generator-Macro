@@ -102,6 +102,23 @@ Private Const TP_CPK_BAND As Double = 0.6          ' TP accepted when its worst-
 Private Const TP_OUTLIER_PROBABILITY As Double = 0.005 ' chance a single part is an outlier
 Private Const TP_OUTLIER_MIN As Double = 2.5       ' outlier kick, in noise sigmas
 Private Const TP_OUTLIER_MAX As Double = 4#
+' Linked holes: every TP source above (fixture, machine, wear and thermal
+' directions, tool-change timing) and the part-to-part noise is mixed from
+' shared parts, so related holes move together:
+'   same face + same op ........................... TP_LINK_FACE
+'   same tool(s) in that op (ToolTable) ........... TP_LINK_TOOL
+'   same hole (same ID or datum letter) + same op .. the rest, less TP_LINK_OWN
+' A face or tool share that does not apply goes to the hole part. Features of
+' one hole are sized on the tightest TP of that hole, so they sit at nearly the
+' same position (concentric); the looser ones are accepted at any Cpk above
+' the minimum. Shared sources scale with each hole's own TP tolerance.
+Private Const TP_LINK_FACE As Double = 0.3
+Private Const TP_LINK_TOOL As Double = 0.35
+Private Const TP_LINK_OWN As Double = 0.05
+Private Const TP_HOLE_NOISE_SHARE As Double = 0.9  ' part-to-part noise shared by features of the same hole
+Private Const TP_SOURCE_SCALE As Double = 0.85     ' typical source size = share x budget x this
+Private Const LINK_MAX_MACHINES As Long = 6        ' machines covered by the shared source table
+Private Const LINK_SLOTS As Long = 102             ' numbers stored per shared key (see LinkIndex)
 Private Const OUTPUT_DECIMALS As Long = 4          ' decimals stored in the results (the CMM reads 4 decimals)
 Private Const MAX_REJECTION_TRIES As Long = 1000   ' tries per random value
 Private Const MAX_ROW_TRIES As Long = 300          ' re-draws of a feature to reach the required Cpk
@@ -333,6 +350,17 @@ Private gFixtureSplit As Double            ' extra fixture separation used while
 Private gShareKeys() As String             ' keys of the shared offset scores (tool or op) of the current product
 Private gShareScores() As Double           ' shared offset score for each key
 Private gShareCount As Long                ' number of shared scores in use
+Private gLinkKeys() As String              ' keys of the shared TP sources (hole, tool, face)
+Private gLinkData() As Double              ' (1 To LINK_SLOTS, 1 To key count) shared random numbers
+Private gLinkCount As Long
+Private gHoleNoiseKeys() As String         ' holes whose part-to-part noise is shared
+Private gHoleNoise() As Double             ' (1 To parts x 3, 1 To hole count)
+Private gHoleNoiseCount As Long
+Private gRowNames() As String              ' cleaned feature names of the current product
+Private gTpHoleKey() As String             ' per DRF row: op + hole ID (or datum letter)
+Private gTpFaceKey() As String             ' per DRF row: op + face ("" if unknown)
+Private gTpToolKeys() As String            ' per DRF row: tools of that op, comma separated
+Private gTpHoleTol() As Double             ' per DRF row: tightest TP tolerance of its hole
 Private gSkippedFeatureCount As Long
 Private gInvalidPositionCount As Long
 Private gLonelyPositionCount As Long
@@ -937,16 +965,24 @@ Private Sub GenerateProductData( _
     ReDim opRow(1 To numberOfRows)
     ReDim results(1 To numberOfRows, 1 To numberOfParts)
 
-    'Shared offset scores start afresh for each product.
+    'Shared offset scores and TP links start afresh for each product.
     gShareCount = 0
     ReDim gShareKeys(1 To 1)
     ReDim gShareScores(1 To 1)
+    gLinkCount = 0
+    ReDim gLinkKeys(1 To 1)
+    ReDim gLinkData(1 To LINK_SLOTS, 1 To 1)
+    gHoleNoiseCount = 0
+    ReDim gHoleNoiseKeys(1 To 1)
+    ReDim gHoleNoise(1 To 3 * numberOfParts, 1 To 1)
+    ReDim gRowNames(1 To numberOfRows)
 
     For i = 1 To numberOfRows
         featureNames(i) = CleanName(rawNames(i))
         lastWords(i) = LastWord(featureNames(i))
         opRow(i) = FinishingOpIndex(featureNames(i), isTransmission)
         gRowOpIndex(i) = opRow(i)
+        gRowNames(i) = featureNames(i)
     Next i
 
     '-----------------------------------------------------------
@@ -1133,6 +1169,10 @@ Private Sub GenerateProductData( _
         End If
 
     Next i
+
+    'Hole, tool and face of every TP group (links related holes).
+    PrepareTpLinks featureNames, roles, opRow, nominals, uppers, lowers, _
+                   numberOfRows, isTransmission
 
     '-----------------------------------------------------------
     ' Generate every row in memory
@@ -2912,7 +2952,8 @@ Private Function GeneratePositionGroup( _
 
         GenerateTpFromCauses axisNominal, axisCount, positionTolerance, requiredCpk, _
                              groupIds, groupCount, numberOfParts, _
-                             bestCoordinates, bestPositions, bestCpk
+                             bestCoordinates, bestPositions, bestCpk, _
+                             positionRow, axisRows
 
     End If
 
@@ -2930,6 +2971,374 @@ Private Function GeneratePositionGroup( _
     Next partNumber
 
     GeneratePositionGroup = True
+
+End Function
+
+' Mixed standard normal number for one TP source: shared parts from the hole,
+' its face and its tools (stored in gLinkData), plus a small own part.
+Private Function SourceNormal( _
+    ByVal useLinks As Boolean, _
+    ByVal slot As Long, _
+    ByVal holeIndex As Long, _
+    ByVal faceIndex As Long, _
+    ByRef toolIndex() As Long, _
+    ByVal toolCount As Long, _
+    ByVal weightHole As Double, _
+    ByVal weightFace As Double, _
+    ByVal weightTool As Double) As Double
+
+    Dim value As Double
+    Dim toolSum As Double
+    Dim k As Long
+
+    If Not useLinks Then
+        SourceNormal = RandomStandardNormal()
+        Exit Function
+    End If
+
+    value = Sqr(weightHole) * gLinkData(slot, holeIndex)
+
+    If faceIndex > 0 Then value = value + Sqr(weightFace) * gLinkData(slot, faceIndex)
+
+    If toolCount > 0 Then
+        For k = 1 To toolCount
+            toolSum = toolSum + gLinkData(slot, toolIndex(k))
+        Next k
+        value = value + Sqr(weightTool) * toolSum / Sqr(toolCount)
+    End If
+
+    SourceNormal = value + Sqr(TP_LINK_OWN) * RandomStandardNormal()
+
+End Function
+
+' Index of a shared TP source key; a new key gets its random numbers:
+'   1-36 fixture offsets (12 machine+fixtures x X,Y,Z), 37-54 machine offsets,
+'   55-72 wear directions, 73-90 thermal directions (6 machines x X,Y,Z),
+'   91-96 tool life and 97-102 tool age at the start (0..1, per machine).
+Private Function LinkIndex(ByVal linkKey As String) As Long
+
+    Dim index As Long
+    Dim slot As Long
+
+    For index = 1 To gLinkCount
+        If gLinkKeys(index) = linkKey Then
+            LinkIndex = index
+            Exit Function
+        End If
+    Next index
+
+    gLinkCount = gLinkCount + 1
+
+    If gLinkCount > UBound(gLinkKeys) Then
+        ReDim Preserve gLinkKeys(1 To gLinkCount * 2)
+        ReDim Preserve gLinkData(1 To LINK_SLOTS, 1 To gLinkCount * 2)
+    End If
+
+    gLinkKeys(gLinkCount) = linkKey
+
+    For slot = 1 To 90
+        gLinkData(slot, gLinkCount) = RandomStandardNormal()
+    Next slot
+
+    For slot = 91 To LINK_SLOTS
+        gLinkData(slot, gLinkCount) = Rnd()
+    Next slot
+
+    LinkIndex = gLinkCount
+
+End Function
+
+' Index of the shared part-to-part noise of a hole (parts x X,Y,Z).
+Private Function HoleNoiseIndex(ByVal holeKey As String, ByVal numberOfParts As Long) As Long
+
+    Dim index As Long
+    Dim slot As Long
+
+    For index = 1 To gHoleNoiseCount
+        If gHoleNoiseKeys(index) = holeKey Then
+            HoleNoiseIndex = index
+            Exit Function
+        End If
+    Next index
+
+    gHoleNoiseCount = gHoleNoiseCount + 1
+
+    If gHoleNoiseCount > UBound(gHoleNoiseKeys) Then
+        ReDim Preserve gHoleNoiseKeys(1 To gHoleNoiseCount * 2)
+        ReDim Preserve gHoleNoise(1 To 3 * numberOfParts, 1 To gHoleNoiseCount * 2)
+    End If
+
+    gHoleNoiseKeys(gHoleNoiseCount) = holeKey
+
+    For slot = 1 To 3 * numberOfParts
+        gHoleNoise(slot, gHoleNoiseCount) = RandomStandardNormal()
+    Next slot
+
+    HoleNoiseIndex = gHoleNoiseCount
+
+End Function
+
+' Scales a vector to length 1 (left as it is if it is zero).
+Private Sub NormaliseVector(ByRef vector() As Double, ByVal axisCount As Long)
+
+    Dim axisNumber As Long
+    Dim vectorLength As Double
+
+    For axisNumber = 1 To axisCount
+        vectorLength = vectorLength + vector(axisNumber) * vector(axisNumber)
+    Next axisNumber
+
+    If vectorLength < 1E-20 Then Exit Sub
+
+    vectorLength = Sqr(vectorLength)
+
+    For axisNumber = 1 To axisCount
+        vector(axisNumber) = vector(axisNumber) / vectorLength
+    Next axisNumber
+
+End Sub
+
+' "OP30" part of a hole key such as "OP30|2H024".
+Private Function OpOfKey(ByVal holeKey As String) As String
+
+    Dim barPosition As Long
+
+    barPosition = InStr(1, holeKey, "|")
+
+    If barPosition > 0 Then
+        OpOfKey = Left$(holeKey, barPosition - 1)
+    Else
+        OpOfKey = holeKey
+    End If
+
+End Function
+
+' Finds the hole, face and tools of every TP group (DRF row), and the tightest
+' TP tolerance among the groups of the same hole.
+Private Sub PrepareTpLinks( _
+    ByRef featureNames() As String, _
+    ByRef roles() As Long, _
+    ByRef opRow() As Long, _
+    ByRef nominals As Variant, _
+    ByRef uppers As Variant, _
+    ByRef lowers As Variant, _
+    ByVal numberOfRows As Long, _
+    ByVal isTransmission As Boolean)
+
+    Dim ownTolerance() As Double
+    Dim upperName As String
+    Dim opText As String
+    Dim holeId As String
+    Dim datumKey As String
+    Dim nominal As Double
+    Dim lowerSpec As Double
+    Dim upperSpec As Double
+    Dim i As Long
+    Dim j As Long
+
+    ReDim gTpHoleKey(1 To numberOfRows)
+    ReDim gTpFaceKey(1 To numberOfRows)
+    ReDim gTpToolKeys(1 To numberOfRows)
+    ReDim gTpHoleTol(1 To numberOfRows)
+    ReDim ownTolerance(1 To numberOfRows)
+
+    For i = 1 To numberOfRows
+
+        If roles(i) = ROLE_TP_VALID Then
+
+            upperName = UCase$(featureNames(i))
+            opText = OperationText(opRow(i), isTransmission)
+            holeId = FirstHoleId(upperName)
+
+            If Len(holeId) > 0 Then
+                gTpHoleKey(i) = opText & "|" & holeId
+                gTpFaceKey(i) = opText & "|" & FaceOfHole(holeId)
+                gTpToolKeys(i) = ToolsForHole(holeId, opText, isTransmission)
+            Else
+                datumKey = DatumLetterKey(upperName)
+                If Len(datumKey) > 0 Then
+                    gTpHoleKey(i) = opText & "|" & datumKey
+                Else
+                    gTpHoleKey(i) = opText & "|ROW " & i
+                End If
+            End If
+
+            If TryGetFeatureLimits(nominals(i), uppers(i), lowers(i), _
+                                   nominal, lowerSpec, upperSpec) Then
+                ownTolerance(i) = MaximumValue(Abs(upperSpec - nominal), Abs(lowerSpec - nominal))
+            End If
+
+        End If
+
+    Next i
+
+    For i = 1 To numberOfRows
+        If Len(gTpHoleKey(i)) > 0 Then
+            gTpHoleTol(i) = ownTolerance(i)
+            For j = 1 To numberOfRows
+                If gTpHoleKey(j) = gTpHoleKey(i) And ownTolerance(j) > 0 Then
+                    If gTpHoleTol(i) <= 0 Or ownTolerance(j) < gTpHoleTol(i) Then
+                        gTpHoleTol(i) = ownTolerance(j)
+                    End If
+                End If
+            Next j
+        End If
+    Next i
+
+End Sub
+
+' First hole/face ID in a name ("" if none).
+Private Function FirstHoleId(ByVal upperName As String) As String
+
+    Dim position As Long
+    Dim holeId As String
+    Dim idLength As Long
+
+    For position = 1 To Len(upperName)
+        If TryReadHoleId(upperName, position, holeId, idLength) Then
+            FirstHoleId = holeId
+            Exit Function
+        End If
+    Next position
+
+End Function
+
+' Face of a hole: for now the number in front of the H or F (2H021 -> face 2).
+' To be replaced by the hole chart.
+Private Function FaceOfHole(ByVal holeId As String) As String
+
+    Dim position As Long
+
+    position = 1
+
+    Do While position <= Len(holeId)
+        If Mid$(holeId, position, 1) < "0" Or Mid$(holeId, position, 1) > "9" Then Exit Do
+        position = position + 1
+    Loop
+
+    FaceOfHole = "FACE " & Left$(holeId, position - 1)
+
+End Function
+
+' "DATUM W" for names such as DATUM_W_TP or DAT_W_CIR ("" if none).
+Private Function DatumLetterKey(ByVal upperName As String) As String
+
+    Dim position As Long
+    Dim letters As String
+    Dim ch As String
+
+    position = InStr(1, upperName, "DATUM_")
+    If position > 0 Then
+        position = position + 6
+    Else
+        position = InStr(1, upperName, "DAT_")
+        If position > 0 Then position = position + 4
+    End If
+
+    If position = 0 Then Exit Function
+
+    Do While position <= Len(upperName)
+        ch = Mid$(upperName, position, 1)
+        If ch < "A" Or ch > "Z" Then Exit Do
+        letters = letters & ch
+        position = position + 1
+    Loop
+
+    If Len(letters) > 0 Then DatumLetterKey = "DATUM " & letters
+
+End Function
+
+' Tools of one hole in one op, comma separated ("" if the hole is not listed).
+Private Function ToolsForHole( _
+    ByVal holeId As String, _
+    ByVal opText As String, _
+    ByVal isTransmission As Boolean) As String
+
+    Dim table As String
+    Dim startPosition As Long
+    Dim endPosition As Long
+    Dim entries() As String
+    Dim k As Long
+    Dim tools As String
+
+    table = ToolTable(isTransmission)
+    startPosition = InStr(1, table, ";" & holeId & "=", vbBinaryCompare)
+    If startPosition = 0 Then Exit Function
+
+    startPosition = startPosition + Len(holeId) + 2
+    endPosition = InStr(startPosition, table, ";")
+    entries = Split(Mid$(table, startPosition, endPosition - startPosition), ",")
+
+    For k = LBound(entries) To UBound(entries)
+        If Left$(entries(k), Len(opText) + 1) = opText & ":" Then
+            If Len(tools) > 0 Then tools = tools & ","
+            tools = tools & Mid$(entries(k), Len(opText) + 2)
+        End If
+    Next k
+
+    ToolsForHole = tools
+
+End Function
+
+' Hole -> tools table from the CNC tool lists (hole=OP:tool,OP:tool;...).
+' Used to link holes cut by the same tool in the same op.
+Private Function ToolTable(ByVal isTransmission As Boolean) As String
+
+    Dim t As String
+
+    t = ";"
+
+    If isTransmission Then
+    t = t & "1H551=OP30:T3070,OP30:T3005;1H341=OP30:T3070,OP30:T3005;1H801=OP30:T3008_T,OP30:T3009_T,OP30:T2042_T;1H921=OP10:T1029_T,OP10:T1032_T;"
+    t = t & "1H010=OP30:T3018_T,OP30:T3027_T,OP30:T3045_T;1H400=OP10:T2018_T,OP30:T3021_T;1H420=OP30:T3055_T;1H403=OP30:T1026_T,OP30:T3006_T;"
+    t = t & "1H425=OP30:T1026_T,OP30:T3006_T;1H701=OP30:T3014_T,OP30:T3016_T;1H621=OP10:T1028_T,OP30:T3011_T;1H611=OP10:T1030_T,OP30:T3011_T;"
+    t = t & "1H110=OP10:T1030_T,OP30:T3011_T;1H105=OP30:T3007_T,OP30:T3011_T;1H1072=OP30:T2048_T,OP30:T3016_T;1H1061=OP30:T3008_T,OP30:T3009_T,OP30:T3011_T;"
+    t = t & "1H002=OP10:T1030_T,OP30:T3011_T;1H1062=OP30:T1026_T,OP30:T3006_T;1H322=OP30:T3031_TS;1H115=OP10:T1011_T,OP10:T1012_T;"
+    t = t & "1H321=OP30:T1025_T,OP30:T3006_T;1H003=OP30:T3055_T;1H1081=OP30:T3008_T,OP30:T3009_T,OP30:T3011_T;1H415=OP30:T1025_T,OP30:T3006_T;"
+    t = t & "1H1011=OP10:T1022_T,OP10:T1023_T;12H101=OP10:T1010_T;1H1041=OP10:T1037_T,OP10:T1023_T;2H024=OP30:T2010_T,OP30:T3022_T;"
+    t = t & "2H030=OP30:T2012_T,OP30:T3024_T;2H500=OP20:T2011_T,OP30:T3023_T;2H040=OP30:T2017_T;2H122=OP30:T3013_T,OP30:T3038_T,OP30:T3016_T;"
+    t = t & "2H119=OP30:T2048_T,OP30:T3016_T;2H115=OP30:T2048_T,OP30:T3015_T,OP30:T3016_T;2H103=OP30:T2048_T,OP30:T3016_T;2H102=OP20:T2050_T,OP30:T3016_T;"
+    t = t & "2H117=OP30:T2048_T,OP30:T3016_T;2H703=OP30:T2058_T;2H700=OP20:T2013_T,OP30:T3028_T;2H800=OP20:T2021_T,OP30:T3043_T;"
+    t = t & "2H921=OP30:T2060_T,OP30:T2061_T,OP30:T2062_T,OP30:T2042_T;22H115=OP20:T2037_T;22H101=OP20:T2016_T;22H111=OP20:T2015_T;"
+    t = t & "2H405=OP20:T2027_T,OP30:T3056_T;2H410=OP30:T3017_T;2H1101=OP30:T2048_T,OP30:T3016_T;2H301=OP20:T2045_T,OP30:T3006_T;"
+    t = t & "2H140=OP30:T3060_T,OP30:T2052_T;31H110=OP10:T1041_T;31H111=OP10:T1028_T,OP10:T1032_T;3H101=OP10:T1037_T,OP10:T1023_T;"
+    t = t & "32H108=OP20:T1029_T,OP20:T2043_T;32H113=OP20:T1029_T,OP20:T2043_T;33H110=OP30:T3008_T,OP30:T3009_T,OP30:T3011_T;33H109=OP30:T3010_T,OP30:T3011_T;"
+    t = t & "33H202=OP30:T3010_T,OP30:T3009_T,OP30:T3040_T,OP30:T3011_T;33H012=OP10:T1007_T,OP10:T1016_T;33H220=OP30:T3039_T;33H210=OP30:T3040_T;"
+    t = t & "33H005=OP20:T2069_T,OP20:T2047_T;33H001=OP10:T1034_T;4H112=OP20:T2066_T;4H211=OP20:T2053_T,OP20:T2056_T;"
+    t = t & "4H221=OP20:T2054_T,OP20:T2056_T;4H500=OP20:T2035_T;4H001=OP20:T2059_T,OP20:T2052_T;4H401=OP10:T1030_T,OP20:T2043_T;"
+    t = t & "4H300=OP10:T1041_T;4H301=OP10:T1028_T,OP10:T1032_T;51H100=OP20:T2025_T,OP20:T2026_T;51H101=OP10:T1028_T,OP20:T2043_T;"
+    t = t & "51H111=OP20:T2045_T,OP20:T2047_T;51H102=OP20:T2034_T;51H200=OP20:T2025_T,OP20:T2026_T;51H210=OP10:T1010_T;"
+    t = t & "53H001=OP20:T2049_T,OP20:T2052_T;6H603=OP20:T2045_T,OP20:T2047_T;6H625=OP20:T2046_T,OP20:T2047_T;6H003=OP10:T1030_T,OP10:T1032_T;"
+    t = t & "6H002=OP10:T1030_T,OP10:T1032_T;6H301=OP10:T1029_T,OP10:T1032_T;6H001=OP10:T1029_T,OP20:T2043_T;6H203=OP10:T1039_T,OP10:T1027_T;"
+    t = t & "6H503=OP10:T1024_T;6H411=OP10:T1028_T,OP10:T1032_T;6H021=OP10:T1013_T,OP10:T1015_T;6H012=OP20:T1025_T,OP20:T2047_T;"
+    t = t & "1H410=OP30:T3020_T;1H200=OP10:T1002_T,OP30:T3042_T;2H010=OP20:T2070_T,OP20:T2102_T,OP30:T3032_T,OP30:T3054_T;2H200=OP10:T1040_T,OP30:T3020_T,OP30:T3029_T;"
+    t = t & "6H600=OP10:T2018_T,OP20:T2019_T;6H030=OP10:T1034_T,OP10:T1035_T,OP10:T1040_T;1H800=OP30:T3019_T;1H004=OP10:T1036_T;"
+    t = t & "1H900=OP20:T2015_T,OP30:T3043_T;10H120=OP10:T1007_T,OP10:T1016_T,OP10:T1017_T;13H101=OP10:T1007_T,OP10:T1019_T;10H125=OP10:T1007_T,OP10:T1020_T,OP10:T1021_T;"
+    t = t & "11H410=OP30:T3031_TS;1H421=OP30:T3030_T;1H422=OP30:T3030_T;22H116=OP20:T2037_T;"
+    t = t & "22H010=OP20:T2030_T;6H050=OP10:T1035_T;6H040=OP10:T1035_T;6H621=OP10:T1020_T,OP10:T1021_T;"
+    t = t & "6H611=OP10:T1020_T;33H011=OP30:T2039_T;"
+    Else
+    t = t & "1H121=OP20:T1061_CS,OP20:T2036_C;1H101=OP20:T1061_CS;1H211=OP10:T1021_C;1H221=OP10:T1021_C;"
+    t = t & "1H130=OP10:T1045_C,OP10:T1065_C,OP20:T2039_C;1H321=OP20:T2030_C,OP20:T2052_C;1H010=OP10:T1041_C,OP10:T1042_C;11H001=OP10:T1041_C,OP10:T1042_C;"
+    t = t & "13H001=OP10:T1040_C,OP10:T1044_C;15H001=OP10:T1040_C,OP10:T1047_C,OP10:T1048_C;1H020=OP10:T1023_C,OP20:T2032_C;1H030=OP10:T1023_C,OP20:T2032_C;"
+    t = t & "1H031=OP10:T1023_C,OP20:T2032_C;1H012=OP10:T1041_C,OP10:T1042_C;1H050=OP20:T2053_C,OP20:T2050_C;12H001=OP10:T1040_C,OP10:T1044_C;"
+    t = t & "1H013=OP20:T1015_C,OP20:T1016_C;1H040=OP10:T1024_C,OP20:T2003_C,OP20:T2038_C;1H011=OP10:T1047_C,OP10:T1048_C;1H421=OP20:T1015_C,OP20:T1016_C;"
+    t = t & "1H420=OP20:T1031_C,OP20:T2005_C,OP20:T2029_C;1H410=OP20:T1031_C,OP20:T2005_C,OP20:T2029_C;1H411=OP20:T1066_C,OP20:T1016_C;1H415=OP20:T2053_C;"
+    t = t & "1H700=OP10:T1008_C,OP20:T2025_C;1H500=OP20:T1033_C,OP20:T2040_C;1H601=OP20:T1039_C;1H600=OP10:T1025_C,OP10:T1030_C,OP20:T2102_C,OP20:T2059_C;"
+    t = t & "1H1001=OP20:T1017_C,OP20:T1018_C;1H901=OP20:T2101_C,OP20:T2019_C;1H931=OP20:T2061_C,OP20:T2062_C,OP20:T2063_C,OP20:T2064_C;1H1101=OP20:T1036_C,OP20:T1037_C,OP20:T2034_C;"
+    t = t & "1H1111=OP20:T1036_C,OP20:T1037_C,OP20:T2034_C;1H1121=OP20:T1036_C,OP20:T1037_C,OP20:T2034_C;1H1131=OP20:T1036_C,OP20:T1037_C,OP20:T2034_C;1H1321=OP20:T2017_C,OP20:T2019_C,OP20:T2103_C;"
+    t = t & "1H1311=OP20:T2017_C,OP20:T2019_C,OP20:T2035_C;1H1331=OP20:T2017_C,OP20:T2019_C;1H1021=OP10:T1008_C,OP20:T1061_CS,OP20:T2033_C;1H1721=OP20:T1064_C,OP20:T2019_C;"
+    t = t & "2H130=OP20:T2014_C,OP20:T1018_C;2H131=OP20:T2014_C,OP20:T1018_C;2H120=OP20:T2009_C,OP20:T2043_C;2H201=OP20:T2011_C,OP20:T2013_C;"
+    t = t & "2H115=OP20:T2011_C,OP20:T2013_C;2H116=OP20:T2018_C;2H110=OP20:T2011_C,OP20:T2013_C,OP20:T2043_C;2H101=OP20:T2018_C;"
+    t = t & "2H105=OP20:T2009_C,OP20:T2018_C,OP20:T2043_C;2H401=OP20:T2016_C,OP20:T2019_C;2H601=OP20:T2020_C,OP20:T2045_C;2H118=OP20:T2017_C,OP20:T2019_C;"
+    t = t & "2H410=OP20:T2051_C,OP20:T2056_C;3H201=OP10:T1011_C,OP10:T1014_C,OP10:T1047_C,OP10:T1048_C;3H101=OP20:T2018_C,OP20:T2036_C;33H010=OP10:T1045_C,OP10:T1065_C;"
+    t = t & "33H011=OP10:T1045_C,OP10:T1065_C;32H010=OP10:T1041_C,OP10:T1042_C;32H011=OP10:T1041_C,OP10:T1042_C;35H101=OP10:T1051_C,OP10:T1052_C;"
+    t = t & "36H101=OP10:T1040_C,OP10:T1045_C,OP10:T1065_C;37H101=OP10:T1040_C,OP10:T1045_C,OP10:T1065_C;4H101=OP10:T1045_C,OP10:T1053_C;52H110=OP10:T1019_C,OP10:T1020_C;"
+    t = t & "51H111=OP10:T1025_C,OP10:T1030_C;6H110=OP10:T1025_C,OP10:T1030_C;6H120=OP10:T1035_C;1H000=OP10:T1032_C,OP20:T2025_C,OP20:T2044_C,OP20:T2005_C;"
+    t = t & "1H300=OP10:T1004_C,OP20:T2007_C,OP20:T2038_C,OP20:T2044_C;1H800=OP10:T1032_C,OP20:T2027_C;1H921=OP10:T1029_C,OP10:T1030_C;31H010=OP10:T1045_C,OP10:T1065_C,OP10:T1046_C;"
+    End If
+
+    ToolTable = t
 
 End Function
 
@@ -2984,9 +3393,27 @@ Private Sub GenerateTpFromCauses( _
     ByVal numberOfParts As Long, _
     ByRef bestCoordinates() As Double, _
     ByRef bestPositions() As Double, _
-    ByRef bestCpk As Double)
+    ByRef bestCpk As Double, _
+    ByVal positionRow As Long, _
+    ByRef axisRows() As Long)
 
     Dim radiusBudget As Double
+    Dim linkTolerance As Double
+    Dim bandWidth As Double
+    Dim letter(1 To MAX_TP_AXES) As Long
+    Dim holeIndex As Long
+    Dim faceIndex As Long
+    Dim toolIndex() As Long
+    Dim toolCount As Long
+    Dim toolNames() As String
+    Dim weightHole As Double
+    Dim weightFace As Double
+    Dim weightTool As Double
+    Dim noiseIndex As Long
+    Dim lifeIndex As Long
+    Dim sourceScale As Double
+    Dim useLinks As Boolean
+    Dim k As Long
     Dim featureCpk As Double
     Dim direction(1 To MAX_TP_AXES) As Double
     Dim stationOffset() As Double
@@ -3025,8 +3452,58 @@ Private Sub GenerateTpFromCauses( _
     Dim cpkGap As Double
     Dim bestGap As Double
 
-    radiusBudget = positionTolerance / POSITION_MULTIPLIER
+    '--- Links to related holes ---------------------------------------
+    linkTolerance = positionTolerance
+    If gTpHoleTol(positionRow) > 0 And gTpHoleTol(positionRow) < positionTolerance Then
+        linkTolerance = gTpHoleTol(positionRow)
+    End If
+
+    'A looser feature of a tighter hole follows that hole; any Cpk above the
+    'minimum is accepted for it.
+    If linkTolerance < positionTolerance * 0.9999 Then
+        bandWidth = 1E+30
+    Else
+        bandWidth = TP_CPK_BAND
+    End If
+
+    radiusBudget = linkTolerance / POSITION_MULTIPLIER
     featureCpk = requiredCpk + TP_TARGET_SPREAD * Rnd()
+    sourceScale = TP_SOURCE_SCALE / Sqr(axisCount)
+
+    For axisNumber = 1 To axisCount
+        letter(axisNumber) = InStr(1, "XYZ", LastWord(gRowNames(axisRows(axisNumber))), vbTextCompare)
+        If letter(axisNumber) = 0 Then letter(axisNumber) = axisNumber
+    Next axisNumber
+
+    useLinks = (gMachineCount <= LINK_MAX_MACHINES)
+
+    holeIndex = LinkIndex("H|" & gTpHoleKey(positionRow))
+    If Len(gTpFaceKey(positionRow)) > 0 Then faceIndex = LinkIndex("F|" & gTpFaceKey(positionRow))
+
+    toolCount = 0
+    If Len(gTpToolKeys(positionRow)) > 0 Then
+        toolNames = Split(gTpToolKeys(positionRow), ",")
+        ReDim toolIndex(1 To UBound(toolNames) - LBound(toolNames) + 1)
+        For k = LBound(toolNames) To UBound(toolNames)
+            toolCount = toolCount + 1
+            toolIndex(toolCount) = LinkIndex("T|" & OpOfKey(gTpHoleKey(positionRow)) & "|" & toolNames(k))
+        Next k
+    Else
+        ReDim toolIndex(1 To 1)
+    End If
+
+    If faceIndex > 0 Then weightFace = TP_LINK_FACE
+    If toolCount > 0 Then weightTool = TP_LINK_TOOL
+    weightHole = 1# - weightFace - weightTool - TP_LINK_OWN
+
+    noiseIndex = HoleNoiseIndex(gTpHoleKey(positionRow), numberOfParts)
+
+    'Tool-change timing follows the first tool (or the hole).
+    If toolCount > 0 Then
+        lifeIndex = toolIndex(1)
+    Else
+        lifeIndex = holeIndex
+    End If
 
     '--- Fixed sources -------------------------------------------------
     ReDim stationOffset(1 To gStationCount, 1 To axisCount)
@@ -3036,40 +3513,53 @@ Private Sub GenerateTpFromCauses( _
     ReDim wearLevel(1 To gMachineCount, 0 To gTotalDays - 1)
 
     For stationNumber = 1 To gStationCount
-        RandomUnitVector direction, axisCount
-        magnitude = TP_SHARE_FIXTURE * radiusBudget * (0.5 + 0.5 * Rnd())
         For axisNumber = 1 To axisCount
-            stationOffset(stationNumber, axisNumber) = magnitude * direction(axisNumber)
+            stationOffset(stationNumber, axisNumber) = TP_SHARE_FIXTURE * radiusBudget * sourceScale * _
+                SourceNormal(useLinks, (stationNumber - 1) * 3 + letter(axisNumber), _
+                             holeIndex, faceIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightTool)
         Next axisNumber
     Next stationNumber
 
     For machineNumber = 1 To gMachineCount
 
-        RandomUnitVector direction, axisCount
-        magnitude = TP_SHARE_MACHINE * radiusBudget * (0.5 + 0.5 * Rnd())
         For axisNumber = 1 To axisCount
-            machineOffset(machineNumber, axisNumber) = magnitude * direction(axisNumber)
+            machineOffset(machineNumber, axisNumber) = TP_SHARE_MACHINE * radiusBudget * sourceScale * _
+                SourceNormal(useLinks, 36 + (machineNumber - 1) * 3 + letter(axisNumber), _
+                             holeIndex, faceIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightTool)
+            direction(axisNumber) = SourceNormal(useLinks, 54 + (machineNumber - 1) * 3 + letter(axisNumber), _
+                             holeIndex, faceIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightTool)
         Next axisNumber
-
-        RandomUnitVector direction, axisCount
+        NormaliseVector direction, axisCount
         For axisNumber = 1 To axisCount
             wearDirection(machineNumber, axisNumber) = direction(axisNumber)
         Next axisNumber
 
-        RandomUnitVector direction, axisCount
+        For axisNumber = 1 To axisCount
+            direction(axisNumber) = SourceNormal(useLinks, 72 + (machineNumber - 1) * 3 + letter(axisNumber), _
+                             holeIndex, faceIndex, toolIndex, toolCount, _
+                             weightHole, weightFace, weightTool)
+        Next axisNumber
+        NormaliseVector direction, axisCount
         For axisNumber = 1 To axisCount
             thermalDirection(machineNumber, axisNumber) = direction(axisNumber)
         Next axisNumber
 
         'Tool wear: builds up over the tool's life, back to zero at a tool change.
-        toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
-        toolAge = RandBetween(0, toolLife - 1)
+        'Holes cut by the same tool change tools on the same days.
+        If useLinks Then
+            toolLife = TP_TOOL_LIFE_MIN + Int(gLinkData(90 + machineNumber, lifeIndex) * _
+                                              (TP_TOOL_LIFE_MAX - TP_TOOL_LIFE_MIN + 1))
+            toolAge = Int(gLinkData(96 + machineNumber, lifeIndex) * toolLife)
+        Else
+            toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
+            toolAge = RandBetween(0, toolLife - 1)
+        End If
 
         For dayNumber = 0 To gTotalDays - 1
-            If toolAge >= toolLife Then
-                toolAge = 0
-                toolLife = RandBetween(TP_TOOL_LIFE_MIN, TP_TOOL_LIFE_MAX)
-            End If
+            If toolAge >= toolLife Then toolAge = 0
             wearLevel(machineNumber, dayNumber) = TP_SHARE_DRIFT * TP_WEAR_PART * _
                 radiusBudget * toolAge / toolLife
             toolAge = toolAge + 1
@@ -3121,7 +3611,7 @@ Private Sub GenerateTpFromCauses( _
     Next stationNumber
 
     '--- Part-to-part noise: whatever is left for the worst fixture --------
-    baseNoise = MaximumValue(positionTolerance - highestLevel, 0.1 * positionTolerance) / _
+    baseNoise = MaximumValue(linkTolerance - highestLevel, 0.1 * linkTolerance) / _
                 (3# * featureCpk) / POSITION_MULTIPLIER
     noiseScale = 1#
     systematicScale = 1#
@@ -3138,7 +3628,9 @@ Private Sub GenerateTpFromCauses( _
 
             For axisNumber = 1 To axisCount
                 direction(axisNumber) = systematicScale * systematic(axisNumber, partNumber) + _
-                    noiseSigma * RandomStandardNormal()
+                    noiseSigma * (Sqr(TP_HOLE_NOISE_SHARE) * _
+                        gHoleNoise((partNumber - 1) * 3 + letter(axisNumber), noiseIndex) + _
+                        Sqr(1# - TP_HOLE_NOISE_SHARE) * RandomStandardNormal())
             Next axisNumber
 
             'Rare outlier: a kick of a few noise sigmas in a random direction.
@@ -3178,7 +3670,7 @@ Private Sub GenerateTpFromCauses( _
         observedCpk = GroupMinimumCpk(positions, groupIds, numberOfParts, groupCount, _
                                       True, 0#, positionTolerance)
 
-        cpkGap = CpkBandGap(observedCpk, requiredCpk, TP_CPK_BAND)
+        cpkGap = CpkBandGap(observedCpk, requiredCpk, bandWidth)
 
         If cpkGap < bestGap Then
             bestGap = cpkGap
